@@ -28,6 +28,8 @@ interface RunData {
   sessionFile: string;
   model: string | null;
   thinking: string | null;
+  settings: { tools: string | null; clean: boolean };
+  toolErrors: number;
   text: string;
 }
 
@@ -376,6 +378,10 @@ test('Pi renders live progress, compact and expanded results, errors and inspect
   assert.match(collapsed, /✓ Done/);
   assert.match(collapsed, /2 turns · 1 tool · 11 tokens · \$0.015/);
   assert.match(collapsed, /to expand/);
+  const status = collapsed.split('\n').find((line) => line.includes('✓ Done'))!;
+  const split = render(done, false, false, visibleWidth(status) - 3);
+  assert.match(split, /ctrl\+o\s*$/m);
+  assert.doesNotMatch(split, /ctrl\+o to/);
   assert.doesNotMatch(collapsed, /END|sessionFile/);
   const expanded = render(done, false, true);
   assert.match(expanded, /Final: Looks good/);
@@ -409,6 +415,41 @@ test('Pi renders live progress, compact and expanded results, errors and inspect
     .definition.execute('bad', { session, prompt: 'provider-error' }, undefined, undefined, ctx);
   assert.match(render(failure), /✗ Failed[\s\S]*provider failed/);
   assert.match(render(failure, false, true), /\.jsonl/);
+});
+
+test('recorded child tool errors warn without invalidating answers or contaminating later calls', async (t) => {
+  initTheme('dark');
+  const { workspace, sessions, temp } = fixture(t);
+  const extension = await load(
+    fileURLToPath(new URL('../src/extension.ts', import.meta.url)),
+    workspace,
+    path.join(temp, 'agent'),
+  );
+  const ctx = context(workspace, sessions);
+  const params = { name: 'retry', prompt: 'recovered', clean: true, tools: 'read' };
+  const first = await extension.tools
+    .get('subagent_start')!
+    .definition.execute('retry', params, undefined, undefined, ctx);
+  assert.ok(!first.isError);
+  const data = first.structuredContent as unknown as { toolErrors: number; text: string };
+  assert.equal(data.toolErrors, 1);
+  assert.match(data.text, /Final: recovered/);
+  const render = display(extension, 'subagent_start', params);
+  assert.match(render(first), /⚠ 1 tool error/);
+  assert.doesNotMatch(render(first), /✓ Done|✗ Failed/);
+  assert.match(render(first, false, true), /clean: true · tools: read/);
+  const next = { session: params.name, prompt: 'next' };
+  const followup = await extension.tools
+    .get('subagent_continue')!
+    .definition.execute('followup', next, undefined, undefined, ctx);
+  assert.ok(followup.content[0]?.type === 'text');
+  const shown = JSON.parse(followup.content[0].text) as RunData;
+  assert.deepEqual(shown, followup.structuredContent);
+  assert.deepEqual(shown.settings, { clean: true, tools: 'read' });
+  assert.equal(shown.toolErrors, 0);
+  const result = display(extension, 'subagent_continue', next)(followup);
+  assert.match(result, /✓ Done/);
+  assert.doesNotMatch(result, /✓ Done.*retry/, 'the header already identifies this session');
 });
 
 test('nested codemode calls share a temporary widget; direct calls stay inline', async (t) => {

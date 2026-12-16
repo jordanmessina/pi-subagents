@@ -12,6 +12,7 @@ export {
   thinkingLevels,
 } from './core.ts';
 export type { RunProgress } from './progress.ts';
+export type { SessionSettings } from './settings.ts';
 export type {
   AssistantMessage,
   FailureResult,

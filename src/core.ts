@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { FileEntry, SessionEntry, SessionMessageEntry } from '@earendil-works/pi-coding-agent';
 import { observeProgress, type RunProgress, type RunSettings } from './progress.ts';
+import { parseSettings, settingsKey, type SessionSettings } from './settings.ts';
 
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ThinkingLevel = (typeof thinkingLevels)[number];
@@ -21,7 +23,8 @@ export interface RunOptions extends SessionLocation {
   prompt: string;
   model?: string;
   thinking?: ThinkingLevel;
-  tools?: string;
+  /** Omit to inherit on continuation; null delegates selection to Pi (no --tools). */
+  tools?: string | null;
   clean?: boolean;
   signal?: AbortSignal;
   /** Optional live snapshots. Only the resolved result is authoritative. */
@@ -37,6 +40,7 @@ export interface SessionSnapshot {
   sessionId: string;
   cwd: string;
   name?: string;
+  settings: SessionSettings | null;
   entries: FileEntry[];
   messages: SessionMessage[];
 }
@@ -48,6 +52,9 @@ export interface RunResult {
   model?: string;
   thinking?: string;
   text: string;
+  settings: SessionSettings;
+  /** Recorded tool errors this invocation, including errors the child recovered from. */
+  toolErrors: number;
   /** Usage of this invocation only, including nested tools and compaction. */
   usage: Usage;
 }
@@ -107,6 +114,7 @@ export interface SessionInspection {
   sessionId: string;
   name?: string;
   cwd: string;
+  settings: SessionSettings | null;
   lastAssistant?: AssistantMessage;
   toolCalls: Extract<AssistantMessage['content'][number], { type: 'toolCall' }>[];
   toolResults: Extract<SessionMessage, { role: 'toolResult' }>[];
@@ -216,12 +224,14 @@ function readNativeSession(sessionFile: string): SessionSnapshot {
     node = node.parentId ? byId.get(node.parentId) : undefined;
   }
   branch.reverse();
+  const saved = branch.findLast((e) => e.type === 'custom' && e.customType === settingsKey);
   const messages = branch.flatMap((entry) => (entry.type === 'message' ? [entry.message] : []));
   return {
     sessionFile,
     sessionId: header.id,
     cwd: header.cwd,
     name: entries.findLast((entry) => entry.type === 'session_info')?.name,
+    settings: saved?.type === 'custom' ? parseSettings(saved.data) : null,
     entries,
     messages,
   };
@@ -268,12 +278,13 @@ export function result(ref: string, options?: SessionLocation): string {
 }
 
 export function inspectSession(ref: string, options?: SessionLocation): SessionInspection {
-  const { sessionFile, sessionId, name, cwd, messages } = readSession(ref, options);
+  const { sessionFile, sessionId, name, cwd, settings, messages } = readSession(ref, options);
   return {
     sessionFile,
     sessionId,
     name,
     cwd,
+    settings,
     lastAssistant: messages.findLast((message) => message.role === 'assistant'),
     toolCalls: messages.flatMap((message) =>
       message.role === 'assistant'
@@ -376,18 +387,7 @@ async function runSession(
   options: ExecutionOptions,
   identity: ExecutionIdentity,
 ): Promise<RunResult> {
-  let {
-    name,
-    session,
-    prompt,
-    cwd,
-    model,
-    thinking,
-    tools,
-    clean = false,
-    sessionDir,
-    signal,
-  } = options;
+  let { name, session, prompt, cwd, model, thinking, sessionDir, signal } = options;
   signal?.throwIfAborted();
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('Provide a nonempty prompt.');
   if (session) identity.sessionFile = resolveSession(session, { cwd, sessionDir });
@@ -414,6 +414,17 @@ async function runSession(
   }
   if (thinking && !isThinkingLevel(thinking))
     throw new Error(`Invalid thinking level: ${thinking}`);
+  const saved = previous?.settings;
+  if (previous && !saved && (options.tools === undefined || options.clean === undefined)) {
+    throw new Error(
+      'No saved subagent settings. Explicitly specify both tools and clean for this first continuation (CLI: --tools LIST or --use-pi-tools, and --clean or --no-clean).',
+    );
+  }
+  const settings = parseSettings({
+    tools: options.tools === undefined ? (saved?.tools ?? null) : options.tools,
+    clean: options.clean === undefined ? (saved?.clean ?? false) : options.clean,
+  });
+  const { tools, clean } = settings;
   const dir = previous ? path.dirname(previous.sessionFile) : sessionDirectory({ cwd, sessionDir });
   const sessionId = previous?.sessionId || randomUUID();
   Object.assign(identity, { sessionId, sessionDir: dir });
@@ -426,6 +437,13 @@ async function runSession(
   for (const [key, value] of Object.entries({ model, thinking, tools }))
     if (value) args.push(`--${key}`, value);
   if (clean) args.push('--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates');
+  if (!saved || saved.tools !== tools || saved.clean !== clean) {
+    const recorder = new URL(
+      import.meta.url.endsWith('.ts') ? './settings.ts' : './settings.js',
+      import.meta.url,
+    );
+    args.push('-e', fileURLToPath(recorder), `--${settingsKey}`, JSON.stringify(settings));
+  }
   const prior = previous?.messages.findLast((message) => message.role === 'assistant');
   const outcome = await runPi(args, path.resolve(cwd), options, {
     name: identity.name,
@@ -445,6 +463,13 @@ async function runSession(
   }
   if (!sessionFile) throw new Error('Pi exited without creating a session.');
   const completed = readSession(sessionFile);
+  if (
+    !completed.settings ||
+    completed.settings.tools !== tools ||
+    completed.settings.clean !== clean
+  ) {
+    throw new Error('Pi did not persist the requested subagent settings. Inspect before retrying.');
+  }
   const lastAssistant = completed.messages.findLast((message) => message.role === 'assistant');
   const finalEntry = completed.entries.findLast(
     (entry) => entry.type === 'message' && entry.message === lastAssistant,
@@ -455,6 +480,7 @@ async function runSession(
       'Pi did not produce a new assistant response; refusing to return the previous answer.',
     );
   }
+  const added = completed.entries.filter((entry) => !previousIds.has(entry.id));
   return {
     name: completed.name,
     sessionId: completed.sessionId,
@@ -462,7 +488,11 @@ async function runSession(
     model: lastAssistant ? `${lastAssistant.provider}/${lastAssistant.model}` : undefined,
     thinking: lastAssistant?.thinkingLevel,
     text: finalText(completed),
-    usage: usageFor(completed.entries.filter((entry) => !previousIds.has(entry.id))),
+    settings,
+    toolErrors: added.filter(
+      (e) => e.type === 'message' && e.message.role === 'toolResult' && e.message.isError,
+    ).length,
+    usage: usageFor(added),
   };
 }
 

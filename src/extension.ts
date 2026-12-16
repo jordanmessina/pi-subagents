@@ -31,7 +31,7 @@ const thinking = Type.Union(
 const sessionReference = Type.String({
   minLength: 1,
   description:
-    'Full native session JSONL path (preferred), exact ID, or unique name in the selected workspace/sessionDir.',
+    'Unique name or exact ID in the selected session directory, or full native JSONL path anywhere.',
 });
 const common = {
   model: Type.Optional(
@@ -54,15 +54,15 @@ const common = {
     }),
   ),
   tools: Type.Optional(
-    Type.String({
+    Type.Union([Type.String({ minLength: 1 }), Type.Null()], {
       description:
-        'Pi tool selection for this invocation, e.g. read,grep,find,ls. Omitted means normal Pi configuration; repeat on continuation to retain restrictions.',
+        'Pi tool selection, e.g. read,grep,find,ls. Omit to inherit on continuation. Explicit null leaves selection to Pi, which may restore its previous tools.',
     }),
   ),
   clean: Type.Optional(
     Type.Boolean({
       description:
-        'Default false. Disable discovered extensions, MCP, skills, and prompt templates for this invocation only. Repeat on continuation to retain these restrictions; not a sandbox.',
+        'Disable discovered extensions, MCP, skills and prompt templates. Starts default to false; omit to inherit on continuation. Not a sandbox.',
     }),
   ),
 };
@@ -72,6 +72,8 @@ const runOutput = Type.Object({
   sessionFile: Type.String(),
   model: Type.Union([Type.String(), Type.Null()]),
   thinking: Type.Union([Type.String(), Type.Null()]),
+  settings: Type.Object({ tools: Type.Union([Type.String(), Type.Null()]), clean: Type.Boolean() }),
+  toolErrors: Type.Integer({ minimum: 0 }),
   text: Type.String(),
 });
 const errorOutput = Type.Object({
@@ -85,11 +87,11 @@ const errorOutput = Type.Object({
   }),
 });
 const guidelines = [
-  'These calls block until the child Pi process exits. Parallel calls must use different sessions.',
+  'Issue independent starts together in one turn to run in parallel; no wrapper needed. Each waits for its own child to exit.',
   'Never run two writers against one session. Await its current call before continuing it; this also applies to interactive sessions.',
-  'Keep the returned sessionFile in context for follow-ups. Use subagent_inspect only when you need more than the final answer.',
-  'Child sessions share filesystem permissions and credentials. Use separate worktrees for concurrent writers.',
-  'Repeat tools/clean restrictions on each continuation. Structured failures have an error field and include native session identity when known; inspect before retrying.',
+  'Use a unique name for follow-ups in the same session directory; keep sessionFile for use elsewhere. No inspection needed to get the full answer.',
+  'Tools and clean are saved on the child branch. Do not broaden them without authorization. Children share filesystem permissions and credentials; use separate worktrees for concurrent edits.',
+  'Check error for execution failures. toolErrors counts this run’s failed tool results, even if recovered. Verify the answer before dependent work; ask for checkable outputs.',
 ];
 const namespace = {
   name: 'subagents',
@@ -120,6 +122,8 @@ function answer(response: RunResult) {
     sessionFile: response.sessionFile,
     model: response.model ?? null,
     thinking: response.thinking ?? null,
+    settings: response.settings,
+    toolErrors: response.toolErrors,
     text: response.text,
   };
   return {
@@ -203,7 +207,7 @@ export default function extension(pi: ExtensionAPI): void {
     label: 'Start subagent',
     description:
       'Start a fresh, named Pi session and wait for its final answer. Starts inherit parent workspace/model/reasoning unless overridden. Returns native session identity and the entire final answer without wrapper truncation, or a structured error; no sidecar files. Independent sessions can run concurrently.',
-    promptSnippet: 'Run a task in a new, isolated Pi conversation and wait for its final answer.',
+    promptSnippet: 'Run a task in a separate Pi conversation and wait for its final answer.',
     promptGuidelines: guidelines,
     namespace,
     executionMode: 'parallel',
@@ -234,7 +238,7 @@ export default function extension(pi: ExtensionAPI): void {
     name: 'subagent_continue',
     label: 'Continue subagent',
     description:
-      'Continue an existing Pi session and wait for its entire new final answer without wrapper truncation. Restores history, workspace, and saved model/reasoning unless overridden. Repeat tools/clean restrictions for this invocation. Never call while another writer is using this session. Failures return structured errors with session identity when known.',
+      'Continue an idle Pi session and wait for its full new answer. Restores history, workspace, model, reasoning, tools and clean. Overrides persist. For older or unmanaged sessions without saved settings, explicitly supply both tools and clean once.',
     promptSnippet: 'Send a follow-up to a completed subagent session and wait for its new answer.',
     promptGuidelines: guidelines,
     namespace,

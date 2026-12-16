@@ -83,6 +83,96 @@ test('blocking parallel sessions, continuation, settings, native history, no sid
   assert.deepEqual(fs.readdirSync(temp).sort(), ['pi', 'sessions', 'workspace']);
 });
 
+test('native settings follow the active branch and are applied to actual child argv', async (t) => {
+  const { sessions } = fixture(t);
+  const first = await start({
+    name: 'limited',
+    prompt: 'first',
+    sessionDir: sessions,
+    tools: 'read,ls',
+    clean: true,
+  });
+  const file = first.sessionFile;
+  const original = readSession(file);
+  const lastArgs = () => {
+    const user = readSession(file).entries.findLast(
+      (e) => e.type === 'message' && e.message.role === 'user',
+    );
+    return (user as unknown as { args: string[] }).args;
+  };
+  assert.deepEqual(first.settings, { tools: 'read,ls', clean: true });
+  assert.deepEqual(inspectSession(file).settings, first.settings);
+  const followup = await continueSession('limited', { sessionDir: sessions, prompt: 'continue' });
+  assert.deepEqual(followup.settings, first.settings);
+  const args = lastArgs();
+  assert.equal(args[args.indexOf('--tools') + 1], 'read,ls');
+  for (const flag of ['--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates']) {
+    assert.ok(args.includes(flag));
+  }
+  assert.ok(!args.includes('-e'), 'unchanged settings need no recorder');
+  assert.equal(readSession(file).entries.filter((e) => e.type === 'custom').length, 1);
+
+  const changed = await continueSession(file, { prompt: 'narrow', tools: 'read' });
+  assert.deepEqual(changed.settings, { tools: 'read', clean: true });
+  const reset = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [script, 'continue', file, '--no-clean', '--use-pi-tools', '--', 'reset'],
+      { encoding: 'utf8' },
+    ),
+  );
+  assert.deepEqual(reset.settings, { tools: null, clean: false });
+  await continueSession(file, { prompt: 'after CLI reset' });
+  assert.ok(!lastArgs().includes('--no-extensions'));
+  assert.ok(!lastArgs().includes('--tools'));
+  // A parent returning to an earlier branch must not inherit the intervening reset.
+  fs.appendFileSync(
+    file,
+    JSON.stringify({
+      type: 'session_info',
+      name: 'fork',
+      id: 'fork',
+      parentId: original.entries.at(-1)!.id,
+    }) + '\n',
+  );
+  assert.deepEqual((await continueSession(file, { prompt: 'forked' })).settings, first.settings);
+  assert.ok(lastArgs().includes('--no-extensions'));
+});
+
+test('unknown, missing or invalid settings cannot silently revert to normal Pi tools', async (t) => {
+  const { sessions } = fixture(t);
+  await assert.rejects(
+    start({ name: 'empty', prompt: 'blank', tools: ' , ', sessionDir: sessions }),
+    /nonempty/,
+  );
+  await assert.rejects(
+    start({ name: 'legacy', prompt: 'missing-settings', sessionDir: sessions }),
+    /did not persist/,
+  );
+  const file = resolveSession('legacy', { sessionDir: sessions });
+  assert.equal(inspectSession(file).settings, null);
+  const size = fs.statSync(file).size;
+  await assert.rejects(
+    continueSession(file, { prompt: 'untracked', clean: true }),
+    /both tools and clean/,
+  );
+  assert.equal(fs.statSync(file).size, size);
+  const adopted = await continueSession(file, { prompt: 'adopt', clean: true, tools: 'read' });
+  assert.deepEqual(adopted.settings, { clean: true, tools: 'read' });
+  const last = readSession(file).entries.at(-1)!;
+  fs.appendFileSync(
+    file,
+    JSON.stringify({
+      type: 'custom',
+      customType: 'pi-subagents-settings',
+      data: { clean: false },
+      id: 'bad',
+      parentId: last.id,
+    }) + '\n',
+  );
+  await assert.rejects(continueSession(file, { prompt: 'invalid' }), /Expected clean/);
+});
+
 test('provider, truncated, interrupted, startup, and process failures are not successful answers', async (t) => {
   const { sessions } = fixture(t);
   for (const prompt of [

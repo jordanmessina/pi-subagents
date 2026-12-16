@@ -18,7 +18,10 @@ const help = `Usage:
   pi-subagents history SESSION [--cwd DIR] [--session-dir DIR]
 
 Options: --model PROVIDER/MODEL --thinking LEVEL --cwd DIR --session-dir DIR
-         --tools LIST --clean --text
+         --tools LIST | --use-pi-tools    --clean | --no-clean    --text
+
+Continuations reuse recorded tools/clean. Specify both for older sessions without settings.
+--use-pi-tools leaves tool selection to Pi, which may restore the native session's tools.
 
 start/continue block until Pi exits. Output: start/continue = JSON (--text = text),
 result = plain text, inspect = JSON object, history = JSON array.
@@ -40,7 +43,8 @@ async function main(argv: string[], signal: AbortSignal): Promise<void> {
   let textOnly = false;
   while (args.length && args[0] !== '--') {
     const flag = args.shift()!;
-    if (flag === '--clean') options.clean = true;
+    if (flag === '--clean' || flag === '--no-clean') options.clean = flag === '--clean';
+    else if (flag === '--use-pi-tools') options.tools = null;
     else if (flag === '--text') textOnly = true;
     else {
       const keys = {

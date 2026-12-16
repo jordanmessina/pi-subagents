@@ -15,8 +15,10 @@ import {
   TruncatedText,
   stripTerminalSequences,
   truncateToWidth,
+  visibleWidth,
 } from '@earendil-works/pi-tui';
 import type { RunProgress } from './progress.ts';
+import type { SessionSettings } from './settings.ts';
 
 export interface ToolDetails {
   sessionFile?: string | null;
@@ -88,6 +90,21 @@ function metrics(stats: ToolDetails['stats']): string[] {
   ];
 }
 
+/** Keep the keybinding legible in a split pane; never show half a shortcut. */
+function compactSummary(summary: string, key: string, theme: Theme) {
+  const full = `  ${key} to expand`;
+  const short = `  ${key}`;
+  const used = visibleWidth(summary);
+  return {
+    invalidate() {},
+    render(width: number) {
+      const space = width - used;
+      const hint = [full, short].find((s) => key && visibleWidth(s) <= space);
+      return new TruncatedText(summary + (hint ? theme.fg('dim', hint) : '')).render(width);
+    },
+  };
+}
+
 function running(p: RunProgress, ms: number, theme: Theme): string {
   const last = !p.activeTools && p.recentTools.at(-1);
   return (
@@ -107,6 +124,9 @@ function envelope(raw: string) {
       model?: string;
       thinking?: string;
       text?: string;
+      settings?: SessionSettings;
+      toolErrors?: number;
+      view?: string;
       error?: { message: string };
       data?: unknown;
     };
@@ -131,7 +151,12 @@ export function renderResult(
   if (isPartial) {
     if (!p) return new TruncatedText(theme.fg('warning', brief(raw)));
     row(running(p, ms ?? 0, theme));
-    const meta = [context.args?.session && p.name, p.model, p.thinking, ...metrics(p)];
+    const meta = [
+      context.args?.session && context.args.session !== p.name && p.name,
+      p.model,
+      p.thinking,
+      ...metrics(p),
+    ];
     row(theme.fg('muted', metadata(meta)));
     if (expanded) {
       for (const tool of p.recentTools) row(theme.fg('dim', `  → ${brief(tool)}`));
@@ -142,22 +167,34 @@ export function renderResult(
 
   const data = envelope(raw);
   const failed = context.isError || result.isError || data.error;
-  const status = details.cancelled ? '■ Cancelled' : failed ? '✗ Failed' : '✓ Done';
+  const status = details.cancelled
+    ? '■ Cancelled'
+    : failed
+      ? '✗ Failed'
+      : data.toolErrors
+        ? `⚠ ${count(data.toolErrors, 'tool error')}`
+        : data.view
+          ? '✓ Read'
+          : '✓ Done';
   const meta = [
     ms !== undefined && elapsed(ms),
-    context.args?.session && data.name,
+    context.args?.session && context.args.session !== data.name && data.name,
     data.model,
     data.thinking,
     ...metrics(details.stats),
   ];
   const key = context.keyText?.('app.tools.expand') ?? 'ctrl+o';
-  const hint = !expanded && key ? theme.fg('dim', `  ${key} to expand`) : '';
   const summary =
-    theme.fg(failed ? 'error' : 'success', status) +
-    theme.fg('muted', '  ' + metadata(meta)) +
-    hint;
+    theme.fg(failed ? 'error' : data.toolErrors ? 'warning' : 'success', status) +
+    theme.fg('muted', '  ' + metadata(meta));
   if (expanded) line(summary);
-  else row(summary);
+  else box.addChild(compactSummary(summary, key, theme));
+  if (expanded && data.settings) {
+    const { clean, tools } = data.settings;
+    line(
+      theme.fg('muted', `clean: ${clean} · tools: ${tools === null ? 'Pi-managed' : plain(tools)}`),
+    );
+  }
   if (expanded && details.sessionFile) line(theme.fg('dim', plain(details.sessionFile)));
 
   const text =

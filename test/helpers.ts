@@ -28,8 +28,9 @@ const event = value => { if (arg('--mode') === 'json') console.log(JSON.stringif
 let prompt = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', s => prompt += s);
-process.stdin.on('end', () => {
+process.stdin.on('end', async () => {
   if (prompt === 'startup-error') { console.error('bad credentials'); process.exit(2); }
+  if (prompt === 'wait-stubborn') process.on('SIGTERM', () => {});
   const resumed = arg('--session');
   const dir = resumed ? path.dirname(resumed) : arg('--session-dir');
   const id = arg('--session-id');
@@ -41,22 +42,30 @@ process.stdin.on('end', () => {
     append({ type: 'session', version: 3, id, cwd: process.cwd(), pid: process.pid });
     append({ type: 'session_info', id: 'name', parentId: null, name: arg('--name') });
   }
+  if (arg('-e') && prompt !== 'missing-settings') {
+    const { default: recorder } = await import(arg('-e'));
+    recorder({
+      registerFlag() {},
+      getFlag: name => arg('--' + name),
+      on: (name, handler) => { if (name === 'session_start') handler(); },
+      appendEntry: (customType, data) => append({ type: 'custom', id: 'settings-' + entries.length, parentId: entries.at(-1).id, customType, data }),
+    });
+  }
   const old = entries.findLast(e => e.message?.role === 'assistant')?.message;
   if (prompt === 'handled') return;
   const n = entries.length;
-  append({ type: 'message', id: 'user-' + n, parentId: entries.at(-1).id, timestamp: new Date().toISOString(), message: { role: 'user', content: prompt } });
+  append({ type: 'message', id: 'user-' + n, parentId: entries.at(-1).id, timestamp: new Date().toISOString(), message: { role: 'user', content: prompt }, args });
   event({ type: 'turn_start' });
   event({ type: 'message_update', assistantMessageEvent: { type: 'thinking_start' } });
   event({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'private reasoning' } });
   if (prompt.startsWith('wait')) {
-    if (prompt === 'wait-stubborn') process.on('SIGTERM', () => {});
     setInterval(() => {}, 1000);
     return;
   }
   if (prompt === 'interrupted') return;
   const usage = (input, output, cost) => ({ input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } });
   append({ type: 'message', id: 'call-' + n, parentId: entries.at(-1).id, message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tool-' + n, name: 'read', arguments: { path: 'hello.txt' } }], stopReason: 'toolUse' } });
-  append({ type: 'message', id: 'tool-' + n, parentId: entries.at(-1).id, message: { role: 'toolResult', toolCallId: 'tool-' + n, toolName: 'read', content: [{ type: 'text', text: 'hello' }], usage: usage(1, 2, 0.005) } });
+  append({ type: 'message', id: 'tool-' + n, parentId: entries.at(-1).id, message: { role: 'toolResult', toolCallId: 'tool-' + n, toolName: 'read', isError: prompt === 'recovered', content: [{ type: 'text', text: 'hello' }], usage: usage(1, 2, 0.005) } });
   event({ type: 'message_end', message: { role: 'assistant', usage: usage(1, 1, 0.1) } });
   event({ type: 'tool_execution_start', toolCallId: 'read-1', toolName: 'read', args: { path: 'hello.txt' } });
   setTimeout(() => {
