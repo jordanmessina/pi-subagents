@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,6 +12,7 @@ import {
   type AgentToolResult,
   type Extension,
   type ExtensionToolContext,
+  type ToolRenderers,
 } from '@earendil-works/pi-coding-agent';
 import {
   stripTerminalSequences,
@@ -19,7 +21,8 @@ import {
   type TUI,
 } from '@earendil-works/pi-tui';
 import { resolveSession } from '../src/core.ts';
-import type { ToolDetails } from '../src/tui.ts';
+import { observeProgress, type RunProgress } from '../src/progress.ts';
+import { renderResult, type ToolDetails } from '../src/tui.ts';
 import { fixture, until } from './helpers.ts';
 
 interface RunData {
@@ -315,8 +318,8 @@ test('large error results retain the full message and native identity in direct 
   assert.ok(Buffer.byteLength(response.content[0].text) > 12 * 1024);
 });
 
-function display(extension: Extension, name: string, args: Record<string, unknown>) {
-  const tool = extension.tools.get(name)!.definition;
+function display(source: Extension | ToolRenderers, name: string, args: Record<string, unknown>) {
+  const tool = 'tools' in source ? source.tools.get(name)!.definition : source;
   const component = new ToolExecutionComponent(
     name,
     'id',
@@ -338,6 +341,49 @@ function display(extension: Extension, name: string, args: Record<string, unknow
     return lines.map((line) => stripTerminalSequences(line).trimEnd()).join('\n');
   };
 }
+
+test('live rows time the displayed tool and distinguish native activity from UI ticks', (t) => {
+  initTheme('dark');
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const stream = new PassThrough();
+  const frames: RunProgress[] = [];
+  observeProgress(stream, {}, (p) => frames.push(p));
+  const send = (event: object) => stream.write(JSON.stringify(event) + '\n');
+  const render = display({ renderResult } as ToolRenderers, 'subagent_start', {});
+  const tick = () =>
+    render({ content: [], details: { progress: frames.at(-1), elapsedMs: now } }, true);
+
+  now = 6000;
+  assert.doesNotMatch(tick(), /last event/);
+  send({ type: 'turn_start' });
+  now = 13000;
+  assert.match(tick(), /Waiting for model · last event 0:07 ago/);
+  send({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_delta', delta: 'secret' },
+  });
+  assert.doesNotMatch(tick(), /last event|secret/);
+  send({ type: 'tool_execution_start', toolCallId: 'a', toolName: 'bash' });
+  assert.doesNotMatch(tick(), /no updates/);
+  now += 6000;
+  assert.match(tick(), /0:19\s+bash · tool 0:06 · no updates yet/);
+  send({ type: 'tool_execution_start', toolCallId: 'b', toolName: 'fetch' });
+  const before = frames.length;
+  now += 4000;
+  send({ type: 'tool_execution_update', toolCallId: 'b', partialResult: { content: 'secret' } });
+  assert.equal(frames.length, before, 'tool updates do not trigger extra redraws');
+  assert.match(tick(), /bash \+1 more · first tool 0:10 · no updates yet/);
+  now += 2000;
+  send({ type: 'tool_execution_end', toolCallId: 'a' });
+  assert.match(tick(), /fetch · tool 0:06 · last update 0:02 ago/);
+  now += 2000;
+  assert.match(tick(), /fetch · tool 0:08 · last update 0:04 ago/);
+  send({ type: 'tool_execution_end', toolCallId: 'b' });
+  assert.doesNotMatch(tick(), /last update|no updates/);
+  assert.doesNotMatch(JSON.stringify(frames), /secret|startedAt|updatedAt/);
+  stream.end();
+});
 
 test('Pi renders live progress, compact and expanded results, errors and inspection without changing payloads', async (t) => {
   initTheme('dark');

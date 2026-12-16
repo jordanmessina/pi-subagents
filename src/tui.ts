@@ -17,7 +17,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from '@earendil-works/pi-tui';
-import type { RunProgress } from './progress.ts';
+import { activityClock, type RunProgress } from './progress.ts';
 import type { SessionSettings } from './settings.ts';
 
 export interface ToolDetails {
@@ -107,11 +107,22 @@ function compactSummary(summary: string, key: string, theme: Theme) {
 
 function running(p: RunProgress, ms: number, theme: Theme): string {
   const last = !p.activeTools && p.recentTools.at(-1);
+  const { startedAt, updatedAt } = activityClock(p) ?? {};
+  const now = performance.now();
+  let timing = '';
+  if (startedAt !== undefined && now - startedAt >= 5000) {
+    const tool = p.activeTools > 1 ? 'first tool' : 'tool';
+    const update =
+      updatedAt === undefined ? 'no updates yet' : `last update ${elapsed(now - updatedAt)} ago`;
+    timing = ` · ${tool} ${elapsed(now - startedAt)} · ${update}`;
+  } else if (!p.activeTools && updatedAt !== undefined && now - updatedAt >= 5000) {
+    timing = ` · last event ${elapsed(now - updatedAt)} ago`;
+  }
   return (
     theme.fg('warning', `● ${elapsed(ms)}`) +
     '  ' +
     theme.fg('toolOutput', brief(p.activity)) +
-    (last ? theme.fg('dim', ` · last: ${brief(last)}`) : '')
+    theme.fg('dim', timing + (last ? ` · last: ${brief(last)}` : ''))
   );
 }
 

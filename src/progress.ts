@@ -19,6 +19,15 @@ export interface RunProgress {
 
 export type RunSettings = Pick<RunProgress, 'name' | 'model' | 'thinking'>;
 
+// The TUI redraws the same snapshot every second. Keep live timing out of
+// serialized progress and never retain a tool's partial output.
+type ActivityClock = { startedAt?: number; updatedAt?: number };
+const clocks = new WeakMap<RunProgress, ActivityClock>();
+
+export function activityClock(progress: RunProgress) {
+  return clocks.get(progress);
+}
+
 function toolLabel(name: string, args: Record<string, unknown> | undefined): string {
   // Never broadcast arbitrary arguments (commands, file contents, credentials, etc.).
   const path = ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(name) && args?.path;
@@ -41,21 +50,30 @@ export function observeProgress(
     recentTools: [],
     draft: '',
   };
-  const active = new Map<string, string>();
+  const active = new Map<string, ActivityClock & { label: string }>();
+  const stream: ActivityClock = {};
   let lastUpdate = 0;
   function publish() {
     lastUpdate = performance.now();
     try {
       const first = active.values().next().value;
-      const activity =
-        first && active.size > 1 ? `${first} +${active.size - 1} more` : (first ?? state.activity);
-      report({ ...state, activity, activeTools: active.size, recentTools: [...state.recentTools] });
+      const activity = first?.label ?? state.activity;
+      const snapshot = {
+        ...state,
+        activity: active.size > 1 ? `${activity} +${active.size - 1} more` : activity,
+        activeTools: active.size,
+        recentTools: [...state.recentTools],
+      };
+      clocks.set(snapshot, first ?? stream);
+      report(snapshot);
     } catch {
       // An observer must not interrupt the child or change its result.
     }
   }
 
   function event(e: JsonAgentSessionEvent) {
+    if (typeof e?.type !== 'string') return;
+    stream.updatedAt = performance.now();
     switch (e.type) {
       case 'turn_start':
         // An oversized tool result can hide its end event. No tool spans turns.
@@ -92,10 +110,15 @@ export function observeProgress(
       }
       case 'tool_execution_start': {
         const label = toolLabel(e.toolName, e.args);
-        active.set(e.toolCallId, label);
+        active.set(e.toolCallId, { label, startedAt: stream.updatedAt });
         state.toolCalls++;
         state.recentTools = [...state.recentTools.slice(-4), label];
         break;
+      }
+      case 'tool_execution_update': {
+        const tool = active.get(e.toolCallId);
+        if (tool) tool.updatedAt = stream.updatedAt;
+        return; // The existing UI tick handles even very chatty tools.
       }
       case 'tool_execution_end':
         active.delete(e.toolCallId);
