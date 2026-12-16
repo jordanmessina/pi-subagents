@@ -1,417 +1,392 @@
-# Pi subagents
+![pi-subagents — a terminal robot sends three smaller robots out over a mountain sunset](assets/banner.png)
 
-A TypeScript package with **two thin entrypoints sharing one core**:
+# pi-subagents
 
-- **CLI:** point an agent at this directory and have it run the command.
-- **Pi extension:** install the directory to get native tools, also callable from codemode.
+**Your agent already knows how to delegate. Give it the tools.**
 
-Both start independent Pi processes, **block until completion**, and return the final assistant
-answer plus the session identity. Both can continue existing sessions and inspect their history.
-Only Pi's native session JSONL is persisted—no registry, locks, logs, result files, or PID polling.
+This [Pi](https://pi.dev/) extension gives your agent three tools to **start, continue, and
+inspect** independent Pi conversations. There's also a [CLI](#cli) that works with the same sessions.
 
-Requires **Node 22.19+** and a configured `pi` executable on PATH. Tested against Pi 1.1.0 and 1.10.0.
+Ask one subagent to trace a bug while another looks for missing tests. Tomorrow, open a fresh
+Pi session in the same project and ask either one a follow-up **by name**. It still has its own
+conversation history.
 
-## Setup
+## Install
+
+You'll need Node.js 22.19+, a configured `pi` on your `PATH`, and Git access to this repository.
 
 ```bash
-cd /path/to/pi-subagents
-npm ci
-npm run build
+pi install git:github.com/jordanmessina/pi-subagents
 ```
 
-### Option 1: command line
+Restart Pi or run `/reload`. Use the Git URL above: **`npm:pi-subagents` is a different project.**
 
-An agent can read this README and call the built CLI from any directory:
+<details>
+<summary>Try it once without installing, or use a local checkout</summary>
 
-```bash
-node /path/to/pi-subagents/dist/cli.js start auth-review \
-  --cwd /path/to/project \
-  --model openai/gpt-6.1-sol --thinking high -- \
-  'Review authentication. Do not modify files.'
-```
-
-For development, run the TypeScript entrypoint without building:
+From your project directory, choose one of these for a single Pi invocation without changing
+your settings:
 
 ```bash
-npm run --silent cli -- start auth-review --cwd /path/to/project -- 'Review authentication.'
-```
-
-`npm run` uses this package's working directory; supply `--cwd` for the target project.
-Optionally run `npm link` to expose the built CLI as `pi-subagents` on PATH.
-
-### Option 2: Pi extension
-
-Install the **package directory**, not a copy of the extension file (it imports the shared core):
-
-```bash
-pi install /absolute/path/to/pi-subagents
-```
-
-Restart Pi or run `/reload`. For a one-invocation trial without installing:
-
-```bash
+pi -e git:github.com/jordanmessina/pi-subagents
+# Or, to try your local changes:
 pi -e /absolute/path/to/pi-subagents/src/extension.ts
 ```
 
-Pi loads the TypeScript entrypoint directly; the package's `pi.extensions` manifest declares it.
-No build is required for extension loading. This does not install a global CLI command.
+To keep using a checkout, run `pi install /absolute/path/to/pi-subagents`. Pi loads the
+TypeScript directly. The extension doesn't require a build or install a global CLI command.
 
-The extension registers:
+</details>
 
-| Tool                | Purpose                                                                     |
-| ------------------- | --------------------------------------------------------------------------- |
-| `subagent_start`    | Start a fresh named session and wait for its final answer                   |
-| `subagent_continue` | Send a follow-up to an existing session and wait for the new answer         |
-| `subagent_inspect`  | Read its summary, full native history, or final result without a model call |
+## Try this first
 
-Start parameters:
-
-```json
-{
-  "name": "auth-review",
-  "cwd": "/path/to/project",
-  "model": "openai/gpt-6.1-sol",
-  "thinking": "high",
-  "tools": "read,grep,find,ls",
-  "clean": true,
-  "prompt": "Review authentication. Do not modify files."
-}
-```
-
-### Continue a conversation
-
-The child process exits when it finishes. `subagent_continue` launches a new Pi process against
-**the same native session**. It restores the conversation and workspace, keeps the saved model,
-reasoning level, `tools` and `clean` settings, and returns only the new answer. The original
-parent doesn't need to stay running or resend the conversation.
-
-If `auth-review` is unique in the current session directory, the follow-up needs just two fields:
-
-```json
-{
-  "session": "auth-review",
-  "prompt": "Explain the second finding."
-}
-```
-
-For a different session directory or an ambiguous name, pass the returned `sessionFile` as
-`session`. See [remembered tool settings](#remembered-tool-settings) for overrides and older sessions.
-
-Start and continue return `sessionFile`, `sessionId`, `name`, `model`, `thinking`, `settings`,
-`toolErrors` and `text`. Distinguish execution from task success:
-
-- **Execution failure:** the extension returns `error`, known session identity and Pi's `isError`
-  flag. In codemode, check for `response.error` even on a fulfilled promise. Direct Node API
-  calls reject on failure.
-- **Child answered:** `toolErrors` counts new native `toolResult` messages with `isError` in this
-  invocation, including errors the child recovered from. A nonzero count does not invalidate the
-  answer, and zero does not prove the task succeeded. Ask for verifiable outputs and check them
-  before starting dependent work.
-
-Direct model-facing output is a JSON envelope containing the **entire final answer**, identical
-to the complete structured result available to codemode. Only the terminal display shows a
-preview. No follow-up tool call is needed to read the rest of an answer.
-No temporary output files are created. Child usage is reported through Pi's tool accounting.
-Cancellation and parent-session shutdown abort owned child work.
-
-### Live progress in Pi
-
-Direct calls get a live row in Pi's terminal UI (TUI). Each child updates independently, even
-when several are running in parallel. For example:
+Open Pi in a project and paste this:
 
 ```text
-subagent auth-review · Review authentication. Do not modify files.
-● 0:18  Waiting for model · last: read src/auth.ts
-openai/gpt-6.1-sol · high · 3 turns · 4 tools · 12,940 tokens · $0.024
+Start two read-only subagents in parallel:
+- startup: Find the main entry point and trace what runs at startup.
+- tests: Identify which startup behaviors the test suite checks.
+
+Ask both to cite files and line numbers. Compare their findings and
+recommend one behavior to test next.
 ```
 
-- **While running:** see elapsed time, the current activity, tool calls, and usage as Pi reports it.
-  Press **Ctrl+O** (Pi's `app.tools.expand` binding by default) to see the full task, the five most
-  recent tool labels, and a rolling preview of the child's draft text. Thinking is shown as a
-  status, never as reasoning text. Tool labels can include file paths, not shell commands or file contents.
-  The counter tracks Pi tool calls, not work inside a tool. A single long-running call can show
-  `1 tool` while the clock advances; the row does not show that tool's internal progress.
-- **After completion:** the compact row shows a preview and invocation stats. A completed run
-  with recorded tool errors shows **⚠ 1 tool error** (or the actual count) instead of **✓ Done**.
-  Expand for the launch settings, session path and full Markdown answer or error. Inspection
-  rows show **✓ Read** and expand to the requested data. Press the same key again to collapse.
-- **Inside codemode:** Pi gives the script one tool row, not one per nested call. A temporary widget
-  above the editor shows up to five active children plus an overflow count. It disappears when they
-  finish; the script still controls what it returns.
+You'll see two live rows. When both finish, ask:
 
-The extension consumes `pi --mode json --print` events for display only. Partial updates may be
-visible to JSON/RPC clients. They do not become conversation messages, and drafts and recent tool
-labels are not saved in the parent's final tool details. Completion still requires a successful
-process exit and a new, valid answer in the native session. Collapsing the display never shortens
-what the model or codemode receives. The CLI's stdout/stderr contract is unchanged.
+```text
+Continue tests. Pass along your recommendation and ask it to sketch
+the smallest useful regression test. Don't edit any files yet.
+```
 
-## Instructions for calling agents
+Or retrieve an answer without running the child again:
 
-1. Give fresh sessions descriptive, unique names. Use the name for follow-ups in the same session
-   directory; keep `sessionFile` for use elsewhere or when names collide.
-2. **Wait for a call to return before continuing that same session. Never run two writers against
-   one session simultaneously.** This is a caller rule, not a file lock. It also applies to
-   interactive Pi processes and calls made through different entrypoints.
-3. Issue independent `subagent_start` calls in the same turn to run them in parallel. No wrapper
-   is required. For concurrent edits, use separate worktrees or avoid overlapping changes.
-   A separate conversation is not a permission sandbox.
-4. Continue an existing session for follow-ups; do not start a new session just to ask the same
-   agent a second question. It restores the saved history and workspace.
-5. After a failure or external tool timeout, inspect before retrying. Do not blindly launch
-   another writer if the original process might still be running.
-6. Ask children to include everything the parent needs in their final answers; those answers
-   are returned in full. Inspect raw history only when you need additional execution details.
+```text
+Show me the saved result from startup, word for word.
+```
 
-## CLI start, continue, and inspect
+`startup` and `tests` are names you chose, not built-in roles. Use a unique name for each
+conversation you want to come back to.
 
-`start` and `continue` wait for the actual Pi process to exit and check both its exit status and
-recorded response. Default output is one JSON object with the session path/ID, name, model,
-reasoning level, saved `settings`, final `text`, and this invocation's `toolErrors` and `usage`.
+## How it works
 
-Once a call has returned:
+Your main Pi conversation is the **parent**. Each **child** starts with its own context window,
+the task the parent sends, and the usual Pi project context. It doesn't get a copy of the
+parent's transcript, so include any decisions, constraints, or examples it needs.
+
+```text
+                     In parallel                       Later
+                  ┌─ startup ──► answer
+Your Pi session ──┤
+                  └─ tests ────► answer  · · ·  continue tests ──► new answer
+```
+
+| Tool                | What it does                                                                 |
+| ------------------- | ---------------------------------------------------------------------------- |
+| `subagent_start`    | Starts a named Pi session and returns the full answer and session identity.  |
+| `subagent_continue` | Reopens that session, asks a follow-up, and returns the new answer.          |
+| `subagent_inspect`  | Reads the saved answer, tool activity, or full history without a model call. |
+
+**Parallel across sessions, one writer per session.** Pi can run independent calls together
+in the same turn. Each call waits for its own child to exit. Wait for that call to return before
+continuing the same child.
+
+**The conversation persists, not the process.** A follow-up launches Pi against the same native
+JSONL file, restoring the conversation and workspace. The original parent can be gone. There's
+no registry, extra log, or background service. In-memory variables don't carry over.
+
+## Live progress
+
+![Pi shows one completed answer and a second child eight seconds into its run, seven of them in Bash.](assets/progress.png)
+
+_`startup` has answered while `tests` is still running the suite. Captured in Pi with a local mock provider._
+
+Each row shows the child's model, reasoning level, turns, tool calls, and reported usage. The
+first clock is the total time for this request. After five seconds in a tool, you'll also see
+**time in that tool** and **time since its last update**:
+
+```text
+● 0:38  bash · tool 0:31 · last update 0:02 ago
+● 0:38  index_project · tool 0:31 · no updates yet
+● 0:38  Waiting for model · last event 0:12 ago
+```
+
+The row tracks native Pi events, not screen refreshes. When no tool is active and Pi is quiet
+for five seconds, it shows the age of the last event. If tools overlap, timing follows the first
+one shown. A quiet tool isn't necessarily stuck, and `1 tool` means one call, not one item processed.
+
+- **Press Ctrl+O** to expand a row (Pi's `app.tools.expand` binding). While running, see the full
+  task, five recent tool labels, and a rolling draft. Thinking is a status, not reasoning text.
+  Labels can include paths; the timer doesn't display commands or partial tool output.
+- **After completion**, expand for the full Markdown answer, launch settings, and session path.
+  `✓ Done` means the child answered. `⚠ 1 tool error` means a tool failed, even if the child
+  recovered. `✓ Read` marks an inspection. Only the display is shortened, never the answer.
+- **Inside codemode**, a temporary widget shows up to five running children plus an overflow
+  count. It disappears when they finish.
+
+## Choosing a model and reasoning level
+
+The parent can choose **both**, independently for each child. For example, ask Pi:
+
+```text
+Use a fast model with low reasoning to map the parser. Call it parser.
+Then continue parser with your strongest coding model and high reasoning
+and ask it to find an input that breaks the parser. Don't change files.
+```
+
+New children inherit the parent's model and reasoning unless specified. Follow-ups keep the
+**child's** choices, even under a different parent. You can change either without starting over.
+Use a `provider/model` available in your Pi setup. Pi adjusts reasoning to what the model supports.
+
+## More ways to use it
+
+**Get an independent second opinion**
+
+```text
+Give a new subagent the requirements and my proposed API, but not our
+conclusions. Ask it for one realistic use case the design makes awkward.
+```
+
+**Review a change twice**
+
+```text
+Continue the reviewer that found the cache bug. Ask it to read the updated
+code, check its original counterexample, and cite the test that now covers it.
+```
+
+**Keep the main conversation focused**
+
+```text
+Have a subagent trace every caller of loadConfig. Ask it to return only
+the callers that would break if the return value were nullable, and why.
+```
+
+**Why just three tools?** Pi already knows how to run tools in parallel and save conversations.
+The parent decides how to split the work. No agent profiles or workflow files are required. If
+your team always reviews changes a particular way, put that convention in `AGENTS.md`.
+
+## Reference
+
+[Tool calls](#tool-calls) · [Run options](#run-options) · [CLI](#cli) · [Codemode](#codemode) ·
+[TypeScript](#typescript-api) · [Storage](#session-storage) · [Limits](#safety-and-limits) · [Development](#development)
+
+### Tool calls
+
+`subagent_start` requires `name` and `prompt`. For example, to restrict a review to file reads
+and searches:
+
+```json
+{
+  "name": "startup",
+  "prompt": "Trace the main entry point. Cite files and line numbers.",
+  "model": "openai/gpt-6.3-astra",
+  "thinking": "low",
+  "tools": "read,grep,find,ls",
+  "clean": true
+}
+```
+
+`subagent_continue` needs only `session` and `prompt` for a child created with this version:
+
+```json
+{
+  "session": "startup",
+  "prompt": "Where would you validate configuration before the first side effect?"
+}
+```
+
+Use a **unique name** or exact session ID in the selected session directory. Keep the returned
+`sessionFile` for a different directory or an ambiguous name. A full path identifies the exact
+session across the extension, CLI, and TypeScript API.
+
+`subagent_inspect` takes `session` and an optional `view`. It returns `{ sessionFile, view, data }`:
+
+| View                | `data`                                                                           |
+| ------------------- | -------------------------------------------------------------------------------- |
+| `summary` (default) | Identity, workspace, settings, latest assistant message, tool calls and results. |
+| `result`            | The complete final answer as plain text.                                         |
+| `history`           | Every raw native entry, including older branches and compaction records.         |
+
+Inspection is a snapshot, not a completion check. You don't need it to get the rest of an answer.
+
+### Run options
+
+| Tool / API     | CLI                      | Meaning                                                                            |
+| -------------- | ------------------------ | ---------------------------------------------------------------------------------- |
+| `model`        | `--model PROVIDER/MODEL` | Choose the child's model.                                                          |
+| `thinking`     | `--thinking LEVEL`       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.                      |
+| `cwd`          | `--cwd DIR`              | Workspace. Defaults to the parent's; a continuation rejects a different workspace. |
+| `sessionDir`   | `--session-dir DIR`      | Directory for session storage or name/ID lookup.                                   |
+| `tools`        | `--tools LIST`           | Explicit tool list, e.g. `read,grep,find,ls`.                                      |
+| `tools: null`  | `--use-pi-tools`         | Leave tool selection to Pi.                                                        |
+| `clean: true`  | `--clean`                | Disable discovery of extensions, MCP, skills, and prompt templates.                |
+| `clean: false` | `--no-clean`             | Allow normal resource discovery.                                                   |
+
+### Remembered tool settings
+
+Fresh sessions default to `tools: null` and `clean: false`. On continuation, **omitted fields
+keep the active branch's values**. Explicit changes persist. `tools: null` is not the same as
+omitting `tools`: Pi 1.10 can restore its native session's tools, while Pi 1.1 can use startup
+defaults. Pass an explicit list when selection matters.
+
+For an older or externally created session with `settings: null`, supply **both** `tools` and
+`clean` on its first continuation. For example:
+
+```json
+{
+  "session": "/path/to/older-session.jsonl",
+  "tools": "read,grep,find,ls",
+  "clean": true,
+  "prompt": "Review your earlier conclusions."
+}
+```
+
+Pi records changes as `pi-subagents-settings` custom entries outside model context, in the
+child's own JSONL. Settings can be saved before a task fails. Inspect before retrying. Running
+plain `pi --session` directly does not apply this package's recorded flags.
+
+### Results and errors
+
+Starts and continuations return `name`, `sessionId`, `sessionFile`, `model`, `thinking`,
+`settings`, `toolErrors`, and the entire final `text`. The extension reports usage through
+Pi's tool accounting. CLI JSON and Node results include `usage` for this invocation only.
+
+- **Execution failed:** the extension sets `isError` and returns `error` with known session
+  identity. Nonzero exits, provider errors, truncated or incomplete answers, and follow-ups
+  without a new answer are failures. An old answer is never substituted for a failed follow-up.
+- **The child answered:** `toolErrors` counts failed native tool results from this invocation,
+  including recovered errors. Zero doesn't prove the task succeeded. Ask for something you can
+  check, such as the command run, its exit status, and the failing test names.
+
+### CLI
+
+The CLI works without installing the extension. From a checkout:
 
 ```bash
-node /path/to/pi-subagents/dist/cli.js continue /path/to/session.jsonl -- \
-  'Explain the second finding and suggest a fix.'
+npm ci
+npm run build
 
-# Override model/reasoning for this follow-up; print only its final answer:
-node /path/to/pi-subagents/dist/cli.js continue /path/to/session.jsonl \
-  --model openai/gpt-6.1-sol --thinking low --text -- \
-  'Summarize the findings in three bullets.'
-
-node /path/to/pi-subagents/dist/cli.js result /path/to/session.jsonl
-node /path/to/pi-subagents/dist/cli.js inspect /path/to/session.jsonl
-node /path/to/pi-subagents/dist/cli.js history /path/to/session.jsonl
+node dist/cli.js start cli-review --tools read,grep,find,ls --clean -- \
+  'Trace how a CLI request reaches Pi. Cite file paths.'
+node dist/cli.js continue cli-review --thinking high --text -- \
+  'Which failure paths need better tests?'
+node dist/cli.js result cli-review
+node dist/cli.js inspect cli-review
+node dist/cli.js history cli-review
 ```
 
-`SESSION` can be a full path, exact ID, or unique display name in the selected session directory.
-Duplicate names are rejected as ambiguous. For a session in another project, prefer its full path.
-`result` is a snapshot read, not a completion check; await the active call first.
-`inspect` includes settings, latest assistant and tool calls/results; `history` includes all raw native
-entries, including older branches, compaction records, and system declarations.
+For another project, use `node /path/to/pi-subagents/dist/cli.js` from that workspace, or pass
+`--cwd`. `npm link` optionally exposes `pi-subagents` on your `PATH`. To skip the build during
+development, use `npm run --silent cli -- start NAME --cwd DIR -- 'PROMPT'`.
 
-### CLI output contract
+| Command                          | Successful stdout                                  |
+| -------------------------------- | -------------------------------------------------- |
+| `start NAME`, `continue SESSION` | One JSON result, or just the answer with `--text`. |
+| `result SESSION`                 | Plain text final answer.                           |
+| `inspect SESSION`                | JSON summary.                                      |
+| `history SESSION`                | JSON array of all native entries.                  |
 
-| Command                           | Successful stdout                                                 |
-| --------------------------------- | ----------------------------------------------------------------- |
-| `start`, `continue`               | One JSON object with identity, final `text`, and invocation usage |
-| `start --text`, `continue --text` | Final answer text only                                            |
-| `result`                          | Final answer text only                                            |
-| `inspect`                         | JSON overview object                                              |
-| `history`                         | JSON array of raw native entries                                  |
-
-On failure, stdout is empty, stderr contains one JSON error object, and the exit status is
-nonzero. This also applies to `--text`. No regex extraction of paths from prose is needed:
+Failures exit nonzero with empty stdout and one JSON object on stderr, even with `--text`:
 
 ```json
 {
   "sessionFile": "/path/to/session.jsonl",
   "sessionId": "session-id",
-  "name": "auth-review",
+  "name": "cli-review",
   "error": { "name": "Error", "message": "The provider failed." }
 }
 ```
 
-Unknown identity fields are `null` (for example, a startup failure before Pi wrote a file).
-A known path may also refer to a requested missing/invalid session; check it before retrying.
-Missing option values are rejected rather than consuming the next flag as a value.
+Unknown identity fields are `null`. A known path may refer to a requested but missing file.
 
-### Run options (CLI and extension)
+### Codemode
 
-| CLI flag                 | Tool/API property | Meaning                                                                     |
-| ------------------------ | ----------------- | --------------------------------------------------------------------------- |
-| `--model PROVIDER/MODEL` | `model`           | Model selection                                                             |
-| `--thinking LEVEL`       | `thinking`        | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`                |
-| `--cwd DIR`              | `cwd`             | Workspace for a fresh session; continuation restores its recorded workspace |
-| `--session-dir DIR`      | `sessionDir`      | Native storage or name/ID lookup directory                                  |
-| `--tools LIST`           | `tools`           | Pi tool selection, e.g. `read,grep,find,ls`                                 |
-| `--use-pi-tools`         | `tools: null`     | Omit Pi's `--tools` flag and let Pi select tools                            |
-| `--clean`                | `clean: true`     | Disable discovered extensions, MCP, skills and prompt templates             |
-| `--no-clean`             | `clean: false`    | Allow normal Pi resource discovery                                          |
-| `--text`                 | —                 | CLI final text only rather than JSON                                        |
-
-Fresh starts inherit the parent model/reasoning when available; otherwise Pi selects its defaults.
-The extension reads its parent settings from Pi's context, not stale environment variables.
-**Continuations retain their own saved model/reasoning unless explicitly overridden.**
-Pi clamps reasoning to model capabilities.
-
-### Remembered tool settings
-
-Starts default to `settings: { tools: null, clean: false }`. On continuation, omitted fields keep
-**that child branch's** values, even with a different parent or entrypoint. Explicit changes
-persist. A small, explicitly loaded child extension uses `pi.appendEntry()` on startup to record
-new or changed settings as native `pi-subagents-settings` custom entries, outside the model
-context. Pi remains the only writer. A setting change can persist even if the subsequent task
-fails. Inspect `settings` before retrying.
-
-**Older or externally created sessions** have `settings: null`. For their first continuation,
-explicitly supply both `tools` and `clean` so missing metadata never silently expands access:
-
-```bash
-pi-subagents continue /path/to/old.jsonl --tools read,grep,find,ls --clean -- 'Review only.'
-```
-
-These are launch options, not a permissions audit. `tools: null` leaves selection to Pi: Pi 1.10
-can restore tools from its native transcript, while 1.1 can use startup defaults. Pass an explicit
-list when selection matters. `clean` disables discovery, not explicit extensions, context files,
-settings, filesystem access or credentials. It is not a sandbox. Running plain `pi --session`
-directly does not apply this package's recorded flags.
-
-## Parallel calls and codemode
-
-With the extension installed, codemode can call the tools directly—no shell construction:
+Ordinary parallel delegation needs no wrapper. If you're already writing a codemode script,
+use `Promise.allSettled()` to handle each child independently. Check for `error` even on a
+fulfilled promise:
 
 ```js
-const completed = await Promise.allSettled([
+const jobs = ['startup', 'tests'].map((area) =>
   tools.subagent_start({
-    name: 'auth',
-    cwd: '/path/to/project',
-    thinking: 'high',
-    prompt: 'Review authentication.',
+    name: `review-${area}`,
+    prompt: `Review ${area}. Cite one concrete risk and its location.`,
+    tools: 'read,grep,find,ls',
+    clean: true,
   }),
-  tools.subagent_start({
-    name: 'tests',
-    cwd: '/path/to/project',
-    thinking: 'low',
-    prompt: 'Review test coverage.',
-  }),
-]);
-for (const item of completed) {
-  if (item.status === 'rejected') {
-    text({ error: item.reason.message });
-  } else if ('error' in item.value) {
-    text({ error: item.value.error, sessionFile: item.value.sessionFile });
-  } else {
-    text(item.value); // Check toolErrors and the answer before dependent work.
-  }
+);
+for (const job of await Promise.allSettled(jobs)) {
+  if (job.status === 'rejected') text({ error: job.reason.message });
+  else if ('error' in job.value)
+    text({ error: job.value.error, sessionFile: job.value.sessionFile });
+  else text(job.value);
 }
 ```
 
-Each successful result means that child has finished. Keep its `sessionFile` in context and use it
-with `tools.subagent_continue({session, prompt})` later. `subagent_inspect` defaults to `summary`:
-its `data` is an overview object with identity, latest assistant, and tool calls/results.
-`history` returns a raw-entry array in `data`; `result` returns final answer text in `data`.
-For example:
+Use `tools.subagent_continue({ session, prompt })` for a follow-up or
+`tools.subagent_inspect({ session, view: 'result' })` to read the saved answer.
 
-```js
-const inspection = await tools.subagent_inspect({
-  session: '/path/to/session.jsonl',
-  view: 'result',
-});
-if ('error' in inspection) text(inspection);
-else text(inspection.data); // Complete final text.
-```
+### TypeScript API
 
-Successful structured result:
-
-```json
-{ "sessionFile": "/path/to/session.jsonl", "view": "result", "data": "The final answer." }
-```
-
-Without the extension, use `Promise.allSettled()` over independent `tools.bash` calls to the CLI.
-Set a sufficient bash/tool deadline. There is no internal timeout, detached worker, separate
-`wait` step, or concurrency limit imposed by this package.
-
-## Output size and host limits
-
-**Direct extension calls return the full result in one response.** Start/continue return the
-entire final answer text; inspection returns all data for the requested view; errors retain
-their complete message and identity. Model-facing JSON and codemode structured data contain the
-same complete payload. There is no wrapper output cap, pagination, or overflow file.
-The native session path is provided for continuation and optional inspection, not as a required
-second step to retrieve the rest of a completed answer.
-
-Pi 1.1.0's normal custom-extension tool path does not apply a generic per-result byte/line cap.
-Bash's 2,000-line/50-KiB limit is specific to bash, not to direct extension results. Large tool
-results still consume the parent model's context window and are subject to provider request
-limits and normal Pi context management; unlimited input is not guaranteed. A model's output
-token limit is separate: the child's answer becomes input to the parent.
-
-The CLI also prints its full output. When invoked through Pi's built-in bash tool, **Pi** handles
-bash's own model-facing limit and supplies a native full-output path on overflow. Use normal
-`read`/`bash` tools on that path if needed; no wrapper-specific recovery system is added.
-Codemode likewise receives the complete structured tool result, but printing it through a
-codemode script remains subject to codemode's own script-output budget.
-
-## Shared Node/TypeScript API
+From the root of a built checkout:
 
 ```ts
-import { start, continueSession, readSession } from 'pi-subagents';
+import { start, continueSession, readSession } from './dist/index.js';
 
-const [auth, tests] = await Promise.all([
-  start({ name: 'auth', cwd: '/path/to/project', prompt: 'Review authentication.' }),
-  start({ name: 'tests', cwd: '/path/to/project', prompt: 'Review test coverage.' }),
-]);
-const followup = await continueSession(auth.sessionFile, {
-  prompt: 'Explain the second finding.',
-  thinking: 'medium',
+const review = await start({
+  name: 'api-review',
+  prompt: 'Find the public API entry points.',
+  tools: 'read,grep,find,ls',
+  clean: true,
 });
-console.log(followup.text);
-// readSession(auth.sessionFile): native entries and recorded branch messages
+const followup = await continueSession(review.sessionFile, {
+  prompt: 'Which entry points lack examples?',
+});
+console.log(followup.text, readSession(review.sessionFile).settings);
 ```
 
-`start` and `continueSession` optionally accept `onProgress: (snapshot: RunProgress) => void`.
-Snapshots are best-effort and scoped to the current invocation. Await the returned promise for
-completion and authoritative usage. With no callback, the core skips JSON streaming.
+Both calls accept `signal: AbortSignal` and `onProgress: (snapshot: RunProgress) => void`.
+Without a callback, the core skips JSON streaming. Await the promise for the final answer and
+usage. Failures reject with `SubagentError`; `error.identity` carries known session details.
+`failureResult(error)` produces the same error envelope as the CLI and extension.
 
-Both functions also accept an optional `AbortSignal`. Cancellation terminates the child
-and awaits its exit, with forced termination after a short grace period if necessary. CLI signals
-are forwarded into the same cancellation path. External side effects cannot be undone.
+### Session storage
 
-## Storage and errors
+The extension uses the parent's session directory for the same workspace unless you pass
+`sessionDir`. The CLI and API look for an explicit `sessionDir`, then `PI_CODING_AGENT_SESSION_DIR`,
+then a matching parent `PI_SESSION_FILE`, then Pi's workspace directory under
+`~/.pi/agent/sessions/` (respecting `PI_CODING_AGENT_DIR`). For custom storage outside the
+parent's workspace, pass `sessionDir` explicitly. `PI_SUBAGENT_PI` overrides the executable.
 
-Storage uses explicit `sessionDir`, then `PI_CODING_AGENT_SESSION_DIR`, then the parent's native
-session directory when the workspace matches, otherwise Pi's documented
-`~/.pi/agent/sessions/--encoded-workspace--/` (respecting `PI_CODING_AGENT_DIR`).
-For custom settings-only storage outside the parent's workspace, pass `sessionDir` explicitly.
-Full-path continuation uses that exact existing file. `PI_SUBAGENT_PI` can override the executable.
+### Safety and limits
 
-Diagnostics are captured in memory, not log files. Nonzero exits, provider errors,
-model-truncated/incomplete answers, and continuations with no new assistant response are failures.
-Successful long answers are returned in full and remain complete in the native session.
-The old answer is never returned as if it were a successful follow-up.
+- **One writer per session.** Wait for a call to return before continuing that session, including
+  from another parent, the CLI, or interactive Pi. There is no lock. After an external timeout,
+  confirm the original writer has stopped before retrying.
+- **Separate conversations aren't sandboxes.** Children share filesystem permissions and
+  credentials. `clean` doesn't disable explicitly loaded extensions, context files, or settings.
+  Use separate worktrees for concurrent edits and don't broaden tool access without permission.
+- **Cancellation stops work, not its effects.** Cancellation and parent shutdown abort owned child
+  work. The CLI forwards interrupt signals. The core waits for exit and forces termination after
+  a short grace period. There's no built-in timeout or concurrency cap.
+- **Host limits still apply.** The extension doesn't truncate answers, inspection data, or errors.
+  Large results consume parent context. A CLI call through Pi's Bash tool is subject to Bash's
+  output limit and overflow handling. Codemode has its own script-output budget.
+- **Streaming is for display.** JSON/RPC clients may see partial updates. Drafts and recent tool
+  labels aren't saved in the parent's final tool details. Only a successful process exit and a new,
+  valid answer in native history establish completion.
 
-API failures throw `SubagentError`, carrying `error.identity` with the native path/ID/name when
-known. The exported `failureResult(error)` normalizes it to the same serializable error envelope
-used by CLI stderr and extension structured errors, including cancellation after a session was
-persisted. It never creates recovery files. Inspect before retrying, and do not infer from an
-external timeout alone that no writer remains.
-
-## Project structure and development
-
-```text
-src/
-  core.ts          # Shared execution, continuation, native-session reads, usage
-  cli.ts           # CLI argument parsing/output only
-  extension.ts     # Pi tool schemas, context and progress adapters
-  progress.ts      # Bounded, incremental JSON event stream reader
-  settings.ts      # Native child settings recorder and validation
-  tui.ts           # Pi tool renderers and nested-call progress widget
-  index.ts         # Public API exports
-test/
-  core.test.ts
-  extension.test.ts
-  progress.test.ts
-  helpers.ts       # Fake Pi executable shared by the test suites
-```
+## Development
 
 ```bash
-npm run check         # Formatting, strict typecheck, build, tests
-npm run format        # Format source/tests/docs
-npm run build         # JS, declarations, source maps in dist/
-npm run cli -- --help
-npm pack --dry-run    # Check CLI + TypeScript-extension distribution contents
+npm ci
+npm run check       # Formatting, strict TypeScript, build, and tests
+npm run format      # Format source, tests, and docs
+npm pack --dry-run  # Inspect the distribution
 ```
 
-Tests cover parallel blocking calls, branch-local tool settings, CLI text/JSON modes, native
-inspection, stale-answer rejection, structured process/provider errors, cancellation, usage
-deltas, missing CLI option values, complete large CLI and direct-extension output, complete
-large inspection/error results, Unicode/escaping, no sidecars, and **loading source, compiled, and package entrypoints through
-Pi's real loader**.
-They also exercise Pi's real tool-row renderer, recovered tool errors, nested progress, cancellation, split UTF-8,
-malformed events, and oversized frames. They use a fake child executable and require no model calls or credentials.
+The [extension](src/extension.ts), [CLI](src/cli.ts), and [TypeScript API](src/index.ts) share
+[one core](src/core.ts) for launching Pi and reading sessions. See [progress parsing](src/progress.ts),
+[terminal rendering](src/tui.ts), and the [settings recorder](src/settings.ts) for the rest.
 
-Pi, Pi TUI, and TypeBox are host-provided optional peers, not bundled runtime dependencies. Development
-pins Pi's related packages to a matching 1.1.0 family and patches its development-only `undici`
-dependency; the CLI/core emit only Node runtime imports. This package does not change or upgrade
-your installed Pi.
+Tested with Pi 1.1.0 and 1.10.0. The [tests](test/) exercise Pi's loader and terminal renderer
+with a fake child executable, so no provider credentials or model calls are needed. Pi supplies
+the extension's peer dependencies. The compiled CLI and core use only Node.js at runtime.

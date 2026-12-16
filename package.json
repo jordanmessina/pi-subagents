@@ -23,6 +23,7 @@
   "files": [
     "dist",
     "src",
+    "assets/*.png",
     "README.md"
   ],
   "keywords": [
