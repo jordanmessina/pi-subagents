@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FileEntry, SessionEntry, SessionMessageEntry } from '@earendil-works/pi-coding-agent';
+import { observeProgress, type RunProgress, type RunSettings } from './progress.ts';
 
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ThinkingLevel = (typeof thinkingLevels)[number];
@@ -23,6 +24,8 @@ export interface RunOptions extends SessionLocation {
   tools?: string;
   clean?: boolean;
   signal?: AbortSignal;
+  /** Optional live snapshots. Only the resolved result is authoritative. */
+  onProgress?: (progress: RunProgress) => void;
 }
 
 export interface StartOptions extends RunOptions {
@@ -314,8 +317,8 @@ function usageFor(entries: FileEntry[]): Usage {
 async function runPi(
   args: string[],
   cwd: string,
-  prompt: string,
-  signal?: AbortSignal,
+  { prompt, signal, onProgress }: RunOptions,
+  settings: RunSettings,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }> {
   signal?.throwIfAborted();
   const env = { ...process.env };
@@ -327,11 +330,10 @@ async function runPi(
     'PI_REASONING_LEVEL',
   ])
     delete env[key];
-  const child = spawn(process.env.PI_SUBAGENT_PI || 'pi', args, {
-    cwd,
-    env,
-    stdio: ['pipe', 'ignore', 'pipe'],
-  });
+  const executable = process.env.PI_SUBAGENT_PI || 'pi';
+  const child = onProgress
+    ? spawn(executable, ['--mode', 'json', ...args], { cwd, env })
+    : spawn(executable, args, { cwd, env, stdio: ['pipe', 'ignore', 'pipe'] });
   let stderr = '';
   let inputError: Error | undefined;
   let forceKill: NodeJS.Timeout | undefined;
@@ -355,6 +357,7 @@ async function runPi(
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
   try {
+    if (onProgress && child.stdout) observeProgress(child.stdout, settings, onProgress);
     child.stdin.end(prompt); // No shell interpolation or @file expansion.
     const outcome = await closed; // Cancellation also waits for actual child exit.
     signal?.throwIfAborted();
@@ -423,7 +426,12 @@ async function runSession(
   for (const [key, value] of Object.entries({ model, thinking, tools }))
     if (value) args.push(`--${key}`, value);
   if (clean) args.push('--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates');
-  const outcome = await runPi(args, path.resolve(cwd), prompt, signal);
+  const prior = previous?.messages.findLast((message) => message.role === 'assistant');
+  const outcome = await runPi(args, path.resolve(cwd), options, {
+    name: identity.name,
+    model: model ?? (prior ? `${prior.provider}/${prior.model}` : undefined),
+    thinking: thinking ?? prior?.thinkingLevel,
+  });
   let sessionFile = previous?.sessionFile;
   if (!sessionFile && fs.existsSync(dir)) {
     const file = fs.readdirSync(dir).find((file) => file.endsWith(`_${sessionId}.jsonl`));

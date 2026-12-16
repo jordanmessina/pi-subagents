@@ -5,11 +5,21 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   DefaultResourceLoader,
+  initTheme,
   SettingsManager,
+  ToolExecutionComponent,
+  type AgentToolResult,
   type Extension,
   type ExtensionToolContext,
 } from '@earendil-works/pi-coding-agent';
+import {
+  stripTerminalSequences,
+  visibleWidth,
+  type Component,
+  type TUI,
+} from '@earendil-works/pi-tui';
 import { resolveSession } from '../src/core.ts';
+import type { ToolDetails } from '../src/tui.ts';
 import { fixture, until } from './helpers.ts';
 
 interface RunData {
@@ -131,24 +141,24 @@ test('extension abort signal and session shutdown cancel owned child work', asyn
   const ctx = context(workspace, sessions);
   const controller = new AbortController();
   const start = extension.tools.get('subagent_start')!.definition;
+  const updates: ToolDetails[] = [];
+  const args = { name: 'abort-tool', prompt: 'wait' };
   const first = start.execute(
     'abort',
-    { name: 'abort-tool', prompt: 'wait' },
+    args,
     controller.signal,
-    undefined,
+    (partial) => updates.push(partial.details as ToolDetails),
     ctx,
   );
-  // Native error results retain structured data instead of rejecting it away.
-  await until(() => {
-    try {
-      return Boolean(resolveSession('abort-tool', { sessionDir: sessions }));
-    } catch {
-      return false;
-    }
-  });
+  // Silent children still get a clock tick without polling the transcript.
+  await until(() =>
+    updates.some((u) => u.progress?.activity === 'Thinking' && u.elapsedMs! >= 950),
+  );
   controller.abort(new Error('cancelled by tool signal'));
   const cancelled = await first;
   assert.equal(cancelled.isError, true);
+  initTheme('dark');
+  assert.match(display(extension, 'subagent_start', args)(cancelled), /Cancelled/);
   const failure = cancelled.structuredContent as unknown as {
     sessionFile: string;
     error: { message: string };
@@ -301,4 +311,168 @@ test('large error results retain the full message and native identity in direct 
   assert.equal(shown.sessionFile, session);
   assert.equal(shown.error.message, full.error.message);
   assert.ok(Buffer.byteLength(response.content[0].text) > 12 * 1024);
+});
+
+function display(extension: Extension, name: string, args: Record<string, unknown>) {
+  const tool = extension.tools.get(name)!.definition;
+  const component = new ToolExecutionComponent(
+    name,
+    'id',
+    args,
+    {},
+    tool,
+    { requestRender() {} } as TUI,
+    process.cwd(),
+  );
+  component.markExecutionStarted();
+  return (result: AgentToolResult<unknown>, partial = false, expanded = false, width = 120) => {
+    component.updateResult(
+      { content: result.content, details: result.details, isError: !!result.isError },
+      partial,
+    );
+    component.setExpanded(expanded);
+    const lines = component.render(width);
+    assert.ok(lines.every((line) => visibleWidth(line) <= width));
+    return lines.map((line) => stripTerminalSequences(line).trimEnd()).join('\n');
+  };
+}
+
+test('Pi renders live progress, compact and expanded results, errors and inspection without changing payloads', async (t) => {
+  initTheme('dark');
+  const { workspace, sessions, temp } = fixture(t);
+  const extension = await load(
+    fileURLToPath(new URL('../src/extension.ts', import.meta.url)),
+    workspace,
+    path.join(temp, 'agent'),
+  );
+  const ctx = context(workspace, sessions);
+  const params = { name: 'review-🧭', prompt: '**Looks good**\n\n' + '界'.repeat(120) + 'END' };
+  const render = display(extension, 'subagent_start', params);
+  const partials: AgentToolResult<unknown>[] = [];
+  const pending = extension.tools
+    .get('subagent_start')!
+    .definition.execute('id', params, undefined, (partial) => partials.push(partial), ctx);
+  await until(() =>
+    partials.some((p) => (p.details as ToolDetails).progress?.activity === 'read hello.txt'),
+  );
+  const reading = partials.find(
+    (p) => (p.details as ToolDetails).progress?.activity === 'read hello.txt',
+  )!;
+  const live = render(reading, true);
+  assert.match(live, /review-🧭/);
+  assert.match(live, /read hello\.txt/);
+  assert.match(live, /test\/parent · medium · 1 turn · 1 tool · 2 tokens/);
+  assert.doesNotMatch(live, /Done|END|private reasoning/);
+  render(reading, true, false, 24);
+  const done = await pending;
+  const writing = partials.find((p) => (p.details as ToolDetails).progress?.draft);
+  assert.ok(writing);
+  assert.match(render(writing, true), /last: read hello\.txt/);
+  assert.match(render(writing, true, true), /stream-only draft/);
+  assert.doesNotMatch(JSON.stringify(partials), /private reasoning/);
+  assert.ok(partials.every((p) => !p.usage && !p.structuredContent));
+  assert.doesNotMatch(JSON.stringify(done), /stream-only draft|private reasoning/);
+  const collapsed = render(done);
+  assert.match(collapsed, /✓ Done/);
+  assert.match(collapsed, /2 turns · 1 tool · 11 tokens · \$0.015/);
+  assert.match(collapsed, /to expand/);
+  assert.doesNotMatch(collapsed, /END|sessionFile/);
+  const expanded = render(done, false, true);
+  assert.match(expanded, /Final: Looks good/);
+  assert.match(expanded, /END/);
+  assert.match(expanded, /\.jsonl/);
+  render(done, false, true, 32);
+  const session = (done.structuredContent as unknown as RunData).sessionFile;
+  const followup = { session, prompt: 'follow up' };
+  const updates: AgentToolResult<unknown>[] = [];
+  const second = await extension.tools
+    .get('subagent_continue')!
+    .definition.execute('next', followup, undefined, (p) => updates.push(p), ctx);
+  assert.equal((updates[0]!.details as ToolDetails).progress?.name, params.name);
+  assert.match(
+    display(extension, 'subagent_continue', followup)(second),
+    /review-🧭.*2 turns · 1 tool · 11 tokens/,
+  );
+  const inspect = extension.tools.get('subagent_inspect')!.definition;
+  const history = await inspect.execute(
+    'inspect',
+    { session, view: 'history' },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const inspectView = display(extension, 'subagent_inspect', { session, view: 'history' });
+  assert.match(inspectView(history), /history entries/);
+  assert.match(inspectView(history, false, true), /session_info/);
+  const failure = await extension.tools
+    .get('subagent_continue')!
+    .definition.execute('bad', { session, prompt: 'provider-error' }, undefined, undefined, ctx);
+  assert.match(render(failure), /✗ Failed[\s\S]*provider failed/);
+  assert.match(render(failure, false, true), /\.jsonl/);
+});
+
+test('nested codemode calls share a temporary widget; direct calls stay inline', async (t) => {
+  const { workspace, sessions, temp } = fixture(t);
+  const extension = await load(
+    fileURLToPath(new URL('../src/extension.ts', import.meta.url)),
+    workspace,
+    path.join(temp, 'agent'),
+  );
+  const ctx = context(workspace, sessions);
+  let widget: Component | undefined;
+  ctx.mode = 'tui';
+  const theme = { fg: (_color: string, value: string) => value };
+  ctx.ui = {
+    setWidget(
+      _key: string,
+      factory: ((tui: unknown, colors: typeof theme) => Component) | undefined,
+    ) {
+      widget = factory?.({ requestRender() {} }, theme);
+    },
+  } as unknown as ExtensionToolContext['ui'];
+  const rows = () => widget?.render(80).map(stripTerminalSequences) ?? [];
+  const update = async (id: string, parentToolCallId?: string) => {
+    for (const handler of extension.handlers.get('tool_execution_update') ?? []) {
+      await handler(
+        {
+          type: 'tool_execution_update',
+          toolCallId: id,
+          parentToolCallId,
+          toolName: 'subagent_start',
+          args: {},
+          partialResult: {
+            details: {
+              elapsedMs: 62000,
+              progress: { name: id, activity: 'read hello.txt', toolCalls: 2, activeTools: 1 },
+            },
+          },
+        },
+        ctx,
+      );
+    }
+  };
+  await update('direct');
+  assert.deepEqual(rows(), []);
+  await update('alpha', 'codemode');
+  await update('beta', 'codemode');
+  assert.equal(rows().length, 2);
+  assert.match(rows()[0]!, /alpha.*1:02.*read hello/);
+  for (const handler of extension.handlers.get('tool_execution_end') ?? []) {
+    await handler(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'alpha',
+        parentToolCallId: 'codemode',
+        toolName: 'subagent_start',
+        result: {},
+        isError: true,
+      },
+      ctx,
+    );
+  }
+  assert.equal(rows().length, 1);
+  assert.match(rows()[0]!, /beta/);
+  for (const handler of extension.handlers.get('session_shutdown') ?? [])
+    await handler({ type: 'session_shutdown', reason: 'quit' }, ctx);
+  assert.equal(widget, undefined);
 });

@@ -11,6 +11,7 @@ export {
   start,
   thinkingLevels,
 } from './core.ts';
+export type { RunProgress } from './progress.ts';
 export type {
   AssistantMessage,
   FailureResult,

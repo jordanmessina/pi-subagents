@@ -24,6 +24,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 const arg = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+const event = value => { if (arg('--mode') === 'json') console.log(JSON.stringify(value)); };
 let prompt = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', s => prompt += s);
@@ -44,6 +45,9 @@ process.stdin.on('end', () => {
   if (prompt === 'handled') return;
   const n = entries.length;
   append({ type: 'message', id: 'user-' + n, parentId: entries.at(-1).id, timestamp: new Date().toISOString(), message: { role: 'user', content: prompt } });
+  event({ type: 'turn_start' });
+  event({ type: 'message_update', assistantMessageEvent: { type: 'thinking_start' } });
+  event({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'private reasoning' } });
   if (prompt.startsWith('wait')) {
     if (prompt === 'wait-stubborn') process.on('SIGTERM', () => {});
     setInterval(() => {}, 1000);
@@ -53,7 +57,13 @@ process.stdin.on('end', () => {
   const usage = (input, output, cost) => ({ input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } });
   append({ type: 'message', id: 'call-' + n, parentId: entries.at(-1).id, message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tool-' + n, name: 'read', arguments: { path: 'hello.txt' } }], stopReason: 'toolUse' } });
   append({ type: 'message', id: 'tool-' + n, parentId: entries.at(-1).id, message: { role: 'toolResult', toolCallId: 'tool-' + n, toolName: 'read', content: [{ type: 'text', text: 'hello' }], usage: usage(1, 2, 0.005) } });
+  event({ type: 'message_end', message: { role: 'assistant', usage: usage(1, 1, 0.1) } });
+  event({ type: 'tool_execution_start', toolCallId: 'read-1', toolName: 'read', args: { path: 'hello.txt' } });
   setTimeout(() => {
+    event({ type: 'tool_execution_end', toolCallId: 'read-1', toolName: 'read' });
+    event({ type: 'turn_start' });
+    event({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'stream-only draft' } });
+    event({ type: 'agent_settled', aborted: false });
     append({ type: 'message', id: 'final-' + n, parentId: entries.at(-1).id, timestamp: new Date().toISOString(), message: {
       role: 'assistant', provider: 'test', model: arg('--model')?.replace(/^test\\//, '') || old?.model || 'default', thinkingLevel: arg('--thinking') || old?.thinkingLevel || 'off',
       content: [{ type: 'thinking', thinking: 'not output' }, { type: 'text', text: 'Final: ' + prompt + ' 😀\\u2028\\u2029' }],

@@ -9,7 +9,7 @@ Both start independent Pi processes, **block until completion**, and return the 
 answer plus the session identity. Both can continue existing sessions and inspect their history.
 Only Pi's native session JSONL is persisted—no registry, locks, logs, result files, or PID polling.
 
-Requires **Node 22.19+** and a configured `pi` executable on PATH. Tested against Pi 1.1.0.
+Requires **Node 22.19+** and a configured `pi` executable on PATH. Tested against Pi 1.1.0 and 1.10.0.
 
 ## Setup
 
@@ -91,10 +91,38 @@ codemode, check for `response.error` before continuing a child: a structured too
 a fulfilled promise rather than a rejected one. Direct Node API calls still reject on failure.
 
 Direct model-facing output is a JSON envelope containing the **entire final answer**, identical
-to the complete structured result available to codemode. The extension imposes no output-size
-cap, previews, or truncation: no follow-up tool call is needed to read the rest of an answer.
+to the complete structured result available to codemode. Only the terminal display shows a
+preview. No follow-up tool call is needed to read the rest of an answer.
 No temporary output files are created. Child usage is reported through Pi's tool accounting.
 Cancellation and parent-session shutdown abort owned child work.
+
+### Live progress in Pi
+
+Direct calls get a live row in Pi's terminal UI (TUI). Each child updates independently, even
+when several are running in parallel. For example:
+
+```text
+subagent auth-review · Review authentication. Do not modify files.
+● 0:18  Waiting for model · last: read src/auth.ts
+openai/gpt-6.1-sol · high · 3 turns · 4 tools · 12,940 tokens · $0.024
+```
+
+- **While running:** see elapsed time, the current activity, tool calls, and usage as Pi reports it.
+  Press **Ctrl+O** (Pi's `app.tools.expand` binding by default) to see the full task, the five most
+  recent tool labels, and a rolling preview of the child's draft text. Thinking is shown as a
+  status, never as reasoning text. Tool labels can include file paths, not shell commands or file contents.
+- **After completion:** the compact row shows the outcome, a preview, and invocation stats. Expand
+  for the session path and full Markdown answer or error. Inspection rows expand to show the
+  requested result or formatted native data. Press the same key again to collapse.
+- **Inside codemode:** Pi gives the script one tool row, not one per nested call. A temporary widget
+  above the editor shows up to five active children plus an overflow count. It disappears when they
+  finish; the script still controls what it returns.
+
+The extension consumes `pi --mode json --print` events for display only. Partial updates may be
+visible to JSON/RPC clients. They do not become conversation messages, and drafts and recent tool
+labels are not saved in the parent's final tool details. Completion still requires a successful
+process exit and a new, valid answer in the native session. Collapsing the display never shortens
+what the model or codemode receives. The CLI's stdout/stderr contract is unchanged.
 
 ## Instructions for calling agents
 
@@ -246,7 +274,7 @@ Set a sufficient bash/tool deadline. There is no internal timeout, detached work
 **Direct extension calls return the full result in one response.** Start/continue return the
 entire final answer text; inspection returns all data for the requested view; errors retain
 their complete message and identity. Model-facing JSON and codemode structured data contain the
-same complete payload. There is no wrapper output cap, preview, pagination, or overflow file.
+same complete payload. There is no wrapper output cap, pagination, or overflow file.
 The native session path is provided for continuation and optional inspection, not as a required
 second step to retrieve the rest of a completed answer.
 
@@ -279,7 +307,11 @@ console.log(followup.text);
 // readSession(auth.sessionFile): native entries and recorded branch messages
 ```
 
-`start` and `continueSession` accept an optional `AbortSignal`. Cancellation terminates the child
+`start` and `continueSession` optionally accept `onProgress: (snapshot: RunProgress) => void`.
+Snapshots are best-effort and scoped to the current invocation. Await the returned promise for
+completion and authoritative usage. With no callback, the core skips JSON streaming.
+
+Both functions also accept an optional `AbortSignal`. Cancellation terminates the child
 and awaits its exit, with forced termination after a short grace period if necessary. CLI signals
 are forwarded into the same cancellation path. External side effects cannot be undone.
 
@@ -308,12 +340,15 @@ external timeout alone that no writer remains.
 src/
   core.ts          # Shared execution, continuation, native-session reads, usage
   cli.ts           # CLI argument parsing/output only
-  extension.ts     # Pi tool schemas/context adapters only
+  extension.ts     # Pi tool schemas, context and progress adapters
+  progress.ts      # Bounded, incremental JSON event stream reader
+  tui.ts           # Pi tool renderers and nested-call progress widget
   index.ts         # Public API exports
 test/
   core.test.ts
   extension.test.ts
-  helpers.ts       # Fake Pi executable used by both test suites
+  progress.test.ts
+  helpers.ts       # Fake Pi executable shared by the test suites
 ```
 
 ```bash
@@ -329,9 +364,10 @@ inspection, stale-answer rejection, structured process/provider errors, cancella
 deltas, missing CLI option values, complete large CLI and direct-extension output, complete
 large inspection/error results, Unicode/escaping, no sidecars, and **loading source, compiled, and package entrypoints through
 Pi's real loader**.
-They use a fake child executable and require no model calls or credentials.
+They also exercise Pi's real tool-row renderer, nested progress, cancellation, split UTF-8,
+malformed events, and oversized frames. They use a fake child executable and require no model calls or credentials.
 
-Pi and TypeBox are host-provided optional peers, not bundled runtime dependencies. Development
+Pi, Pi TUI, and TypeBox are host-provided optional peers, not bundled runtime dependencies. Development
 pins Pi's related packages to a matching 1.1.0 family and patches its development-only `undici`
 dependency; the CLI/core emit only Node runtime imports. This package does not change or upgrade
 your installed Pi.

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type {
   AgentToolResult,
+  AgentToolUpdateCallback,
   ExtensionAPI,
   ExtensionToolContext,
 } from '@earendil-works/pi-coding-agent';
@@ -17,6 +18,8 @@ import {
   type RunResult,
   type SessionLocation,
 } from './core.ts';
+import type { RunProgress } from './progress.ts';
+import { installNestedProgress, renderCall, renderResult, type ToolDetails } from './tui.ts';
 
 const thinking = Type.Union(
   thinkingLevels.map((level) => Type.Literal(level)),
@@ -137,12 +140,51 @@ function failed(error: unknown) {
   };
 }
 
-async function runTool(work: () => Promise<RunResult>) {
-  try {
-    return answer(await work());
-  } catch (error) {
-    return failed(error);
+async function runTool(
+  signal: AbortSignal,
+  onUpdate: AgentToolUpdateCallback<ToolDetails> | undefined,
+  work: (onProgress: (progress: RunProgress) => void) => Promise<RunResult>,
+): Promise<AgentToolResult<ToolDetails>> {
+  const started = performance.now();
+  const elapsed = () => Math.round(performance.now() - started);
+  let progress: RunProgress | undefined;
+  function update() {
+    if (!progress || signal.aborted) return;
+    try {
+      onUpdate?.({
+        content: [{ type: 'text', text: progress.activity }],
+        details: { progress, elapsedMs: elapsed() },
+      });
+    } catch {
+      // The UI may have gone away during a clock tick or shutdown.
+    }
   }
+  // The clock keeps moving even while a provider or tool is silent.
+  const clock = onUpdate && setInterval(update, 1000).unref();
+  let result: AgentToolResult<ToolDetails>;
+  try {
+    result = answer(
+      await work((snapshot) => {
+        progress = snapshot;
+        update();
+      }),
+    );
+  } catch (error) {
+    result = failed(error);
+  } finally {
+    clearInterval(clock);
+  }
+  result.details.elapsedMs = elapsed();
+  if (signal.aborted) result.details.cancelled = true;
+  if (progress) {
+    result.details.stats = {
+      turns: progress.turns,
+      toolCalls: progress.toolCalls,
+      tokens: result.usage?.totalTokens ?? progress.tokens,
+      cost: result.usage?.cost.total ?? progress.cost,
+    };
+  }
+  return result;
 }
 
 function json(value: unknown): NonNullable<AgentToolResult['structuredContent']> {
@@ -150,6 +192,7 @@ function json(value: unknown): NonNullable<AgentToolResult['structuredContent']>
 }
 
 export default function extension(pi: ExtensionAPI): void {
+  installNestedProgress(pi);
   const shutdown = new AbortController();
   pi.on('session_shutdown', () => shutdown.abort(new Error('Parent Pi session shut down.')));
   const operationSignal = (signal?: AbortSignal) =>
@@ -170,14 +213,18 @@ export default function extension(pi: ExtensionAPI): void {
       ...common,
     }),
     outputSchema: Type.Union([runOutput, errorOutput]),
-    async execute(_id, params, signal, _onUpdate, ctx) {
-      return runTool(() =>
+    renderCall: renderCall('start'),
+    renderResult,
+    async execute(_id, params, signal, onUpdate, ctx) {
+      const childSignal = operationSignal(signal);
+      return runTool(childSignal, onUpdate, (onProgress) =>
         start({
           ...params,
           ...location(params, ctx),
           model: params.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
           thinking: params.thinking ?? ctx.thinkingLevel,
-          signal: operationSignal(signal),
+          signal: childSignal,
+          onProgress,
         }),
       );
     },
@@ -198,14 +245,18 @@ export default function extension(pi: ExtensionAPI): void {
       ...common,
     }),
     outputSchema: Type.Union([runOutput, errorOutput]),
-    async execute(_id, params, signal, _onUpdate, ctx) {
-      return runTool(() => {
+    renderCall: renderCall('continue'),
+    renderResult,
+    async execute(_id, params, signal, onUpdate, ctx) {
+      const childSignal = operationSignal(signal);
+      return runTool(childSignal, onUpdate, (onProgress) => {
         const lookup = location(params, ctx);
         const sessionFile = resolveSession(params.session, lookup);
         return continueSession(sessionFile, {
           ...params,
           cwd: params.cwd ? lookup.cwd : undefined,
-          signal: operationSignal(signal),
+          signal: childSignal,
+          onProgress,
         });
       });
     },
@@ -236,6 +287,8 @@ export default function extension(pi: ExtensionAPI): void {
       Type.Object({ sessionFile: Type.String(), view: Type.String(), data: Type.Unknown() }),
       errorOutput,
     ]),
+    renderCall: renderCall('inspect'),
+    renderResult,
     async execute(_id, params, signal, _onUpdate, ctx) {
       try {
         operationSignal(signal).throwIfAborted();
