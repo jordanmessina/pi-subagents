@@ -80,11 +80,11 @@ Your Pi session ──┤
                   └─ tests ────► answer  · · ·  continue tests ──► new answer
 ```
 
-| Tool                | What it does                                                                 |
-| ------------------- | ---------------------------------------------------------------------------- |
-| `subagent_start`    | Starts a named Pi session and returns the full answer and session identity.  |
-| `subagent_continue` | Reopens that session, asks a follow-up, and returns the new answer.          |
-| `subagent_inspect`  | Reads the saved answer, tool activity, or full history without a model call. |
+| Tool                | What it does                                                                |
+| ------------------- | --------------------------------------------------------------------------- |
+| `subagent_start`    | Starts a named Pi session and returns the full answer and session identity. |
+| `subagent_continue` | Reopens that session, asks a follow-up, and returns the new answer.         |
+| `subagent_inspect`  | Shows what happened. Pass back a `ref` to fetch just that item.             |
 
 **Parallel across sessions, one writer per session.** Pi can run independent calls together
 in the same turn. Each call waits for its own child to exit. Wait for that call to return before
@@ -119,7 +119,7 @@ one shown. A quiet tool isn't necessarily stuck, and `1 tool` means one call, no
   Labels can include paths; the timer doesn't display commands or partial tool output.
 - **After completion**, expand for the full Markdown answer, launch settings, and session path.
   `✓ Done` means the child answered. `⚠ 1 tool error` means a tool failed, even if the child
-  recovered. `✓ Read` marks an inspection. Only the display is shortened, never the answer.
+  recovered. `✓ Read` marks an inspection. The row shows when more pages are available.
 - **Inside codemode**, a temporary widget shows up to five running children plus an overflow
   count. It disappears when they finish.
 
@@ -198,15 +198,66 @@ Use a **unique name** or exact session ID in the selected session directory. Kee
 `sessionFile` for a different directory or an ambiguous name. A full path identifies the exact
 session across the extension, CLI, and TypeScript API.
 
-`subagent_inspect` takes `session` and an optional `view`. It returns `{ sessionFile, view, data }`:
+### Inspect what a child did
 
-| View                | `data`                                                                           |
-| ------------------- | -------------------------------------------------------------------------------- |
-| `summary` (default) | Identity, workspace, settings, latest assistant message, tool calls and results. |
-| `result`            | The complete final answer as plain text.                                         |
-| `history`           | Every raw native entry, including older branches and compaction records.         |
+Starts and continuations already return the full answer. To check the evidence behind it,
+call `subagent_inspect` with just the session:
 
-Inspection is a snapshot, not a completion check. You don't need it to get the rest of an answer.
+```json
+{ "session": "terra" }
+```
+
+`data.recent` lists the newest items first. Each preview has a **`ref`**, a type, and a size.
+For example, a screenshot might look like this (some fields omitted):
+
+```json
+{
+  "ref": "0e0d50d9",
+  "tool": "read",
+  "type": "image",
+  "preview": "image/png 1440×935",
+  "sizeBytes": 239283,
+  "estimatedTokens": 1200
+}
+```
+
+Copy the ref back into the **same tool**. Don't construct it or add a `view`:
+
+```json
+{ "session": "terra", "ref": "0e0d50d9" }
+```
+
+That returns **one native image**, not its base64 as text. The same pattern retrieves text,
+tool arguments, or recorded JSON such as edit details. An entry can produce several refs.
+A tool result's `callRef`, when available, retrieves its arguments. File paths are just paths:
+inspection never opens files mentioned by the child or recreates artifacts it didn't save.
+
+**Optional controls**
+
+- Pass the `run` from a start or continuation to restrict any inspection to that invocation,
+  even after later follow-ups. Omit it for the session. Refs are local to a session and use
+  native entry IDs, not positions in a moving list.
+- `filter` narrows discovery to `images`, `errors`, or an exact tool name. For example,
+  `{ "session": "terra", "filter": "images", "limit": 1 }` finds the newest image without fetching it.
+- `view: "result"` reads saved final text. `view: "history"` reads sanitized entries in file
+  order, including other branches. To inspect the entry behind a preview, use its `offset`
+  with `view: "history", limit: 1` in the same scope. The default `summary` follows the active branch.
+- For more, pass `nextOffset` as `offset` with the same arguments. `total`, zero-based `offset`
+  and positive `limit` count preview items, history entries, or Unicode code points for text.
+  Concatenate text pages without separators. Large JSON is paged as `type: "json-text"`;
+  parse it after concatenating. An oversized history entry is marked `omitted`; use its
+  individual refs or read the original native file locally.
+
+**Sizes and limits.** `entrySizeBytes` measures the original JSONL row without its newline.
+`sizeBytes` on a preview measures the selected content (decoded bytes for images). `totals`
+counts entries, serialized bytes, calls, results, errors and images for the selected branch,
+not just the visible page. `content` breaks down retrievable blocks by type. `estimatedTokens`
+uses Pi's rough context heuristic (text length / 4, 1,200 per image), not provider billing.
+
+Inspection text and JSON are capped at **50 KiB**. Discovery and history never attach images;
+they omit image data, thinking and provider signatures. Only an explicit image ref can add a
+native PNG, JPEG, GIF or WebP attachment (up to 5 MiB). Inspection reads a snapshot without
+running the child or modifying the file. It doesn't check whether a child has finished.
 
 ### Run options
 
@@ -246,7 +297,7 @@ plain `pi --session` directly does not apply this package's recorded flags.
 
 ### Results and errors
 
-Starts and continuations return `name`, `sessionId`, `sessionFile`, `model`, `thinking`,
+Starts and continuations return `name`, `sessionId`, `sessionFile`, `run`, `model`, `thinking`,
 `settings`, `toolErrors`, and the entire final `text`. The extension reports usage through
 Pi's tool accounting. CLI JSON and Node results include `usage` for this invocation only.
 
@@ -278,12 +329,12 @@ For another project, use `node /path/to/pi-subagents/dist/cli.js` from that work
 `--cwd`. `npm link` optionally exposes `pi-subagents` on your `PATH`. To skip the build during
 development, use `npm run --silent cli -- start NAME --cwd DIR -- 'PROMPT'`.
 
-| Command                          | Successful stdout                                  |
-| -------------------------------- | -------------------------------------------------- |
-| `start NAME`, `continue SESSION` | One JSON result, or just the answer with `--text`. |
-| `result SESSION`                 | Plain text final answer.                           |
-| `inspect SESSION`                | JSON summary.                                      |
-| `history SESSION`                | JSON array of all native entries.                  |
+| Command                          | Successful stdout                                    |
+| -------------------------------- | ---------------------------------------------------- |
+| `start NAME`, `continue SESSION` | One JSON result, or just the answer with `--text`.   |
+| `result SESSION`                 | Plain text final answer.                             |
+| `inspect SESSION`                | Same bounded tool previews as the extension summary. |
+| `history SESSION`                | All raw native entries, including image data.        |
 
 Failures exit nonzero with empty stdout and one JSON object on stderr, even with `--text`:
 
@@ -323,6 +374,18 @@ for (const job of await Promise.allSettled(jobs)) {
 
 Use `tools.subagent_continue({ session, prompt })` for a follow-up or
 `tools.subagent_inspect({ session, view: 'result' })` to read the saved answer.
+For an explicit image ref, display the native block with `image()`. Don't print or return the
+whole response: only this structured response includes the requested image's base64 data.
+
+```js
+const index = await tools.subagent_inspect({ session: 'terra', filter: 'images', limit: 1 });
+const item = index.data?.recent[0];
+if (item) {
+  const shot = await tools.subagent_inspect({ session: 'terra', ref: item.ref });
+  if (shot.image) image(shot.image);
+  else text(shot.error);
+}
+```
 
 ### TypeScript API
 
@@ -348,6 +411,20 @@ Without a callback, the core skips JSON streaming. Await the promise for the fin
 usage. Failures reject with `SubagentError`; `error.identity` carries known session details.
 `failureResult(error)` produces the same error envelope as the CLI and extension.
 
+`inspectSession()` and CLI `inspect` group bounded previews into `toolCalls`, `toolResults`
+and `messages`. For the same newest-first index as the Pi tool, use `discover()` and
+`retrieve()` from the package. Neither requires Pi at runtime:
+
+```ts
+const snapshot = readSession(review.sessionFile, { run: review.run });
+const item = discover(snapshot, { filter: 'errors', limit: 1 }).data.recent[0];
+if (item) console.log(retrieve(snapshot, item.ref).page.data);
+```
+
+`retrieve` keeps a selected image separate in `.image`. `readSession(sessionFile).messages`
+contains the original active-branch messages; `.entries` includes all raw entries. Use
+`result(sessionFile)` for the complete final answer without paging.
+
 ### Session storage
 
 The extension uses the parent's session directory for the same workspace unless you pass
@@ -367,9 +444,10 @@ parent's workspace, pass `sessionDir` explicitly. `PI_SUBAGENT_PI` overrides the
 - **Cancellation stops work, not its effects.** Cancellation and parent shutdown abort owned child
   work. The CLI forwards interrupt signals. The core waits for exit and forces termination after
   a short grace period. There's no built-in timeout or concurrency cap.
-- **Host limits still apply.** The extension doesn't truncate answers, inspection data, or errors.
-  Large results consume parent context. A CLI call through Pi's Bash tool is subject to Bash's
-  output limit and overflow handling. Codemode has its own script-output budget.
+- **Host limits still apply.** Unlike inspection, starts and continuations return unabridged
+  answers and errors. Ask for concise results. CLI `history` can contain sensitive screenshots
+  and large outputs; filter locally before sending anything to a model. Pi's Bash tool and
+  codemode have their own output budgets.
 - **Streaming is for display.** JSON/RPC clients may see partial updates. Drafts and recent tool
   labels aren't saved in the parent's final tool details. Only a successful process exit and a new,
   valid answer in native history establish completion.

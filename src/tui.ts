@@ -17,6 +17,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from '@earendil-works/pi-tui';
+import type { SessionInspection } from './core.ts';
 import { activityClock, type RunProgress } from './progress.ts';
 import type { SessionSettings } from './settings.ts';
 
@@ -35,7 +36,14 @@ type Context = Parameters<NonNullable<ToolRenderers['renderResult']>>[3] & {
   keyText?: (binding: 'app.tools.expand') => string;
 };
 
-type Args = { name?: string; session?: string; prompt?: string; view?: string };
+type Args = {
+  name?: string;
+  session?: string;
+  prompt?: string;
+  view?: string;
+  ref?: string;
+  filter?: string;
+};
 
 function plain(text: string): string {
   return stripTerminalSequences(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
@@ -61,7 +69,10 @@ export function renderCall(action: 'start' | 'continue' | 'inspect') {
     const ref = args.name ? brief(args.name) : label(args.session || '…');
     const header = theme.fg('toolTitle', theme.bold(title)) + ' ' + theme.fg('accent', ref);
     if (action === 'inspect')
-      return new TruncatedText(header + theme.fg('muted', ` · ${brief(args.view ?? 'summary')}`));
+      return new TruncatedText(
+        header +
+          theme.fg('muted', ` · ${brief(args.ref ?? args.filter ?? args.view ?? 'summary')}`),
+      );
     const prompt = args.prompt ?? '';
     if (context.expanded) return new Text(header + '\n' + theme.fg('muted', plain(prompt)), 0, 0);
     return new TruncatedText(header + theme.fg('muted', ` · ${brief(prompt)}`));
@@ -138,6 +149,9 @@ function envelope(raw: string) {
       settings?: SessionSettings;
       toolErrors?: number;
       view?: string;
+      nextOffset?: number;
+      total?: number;
+      type?: string;
       error?: { message: string };
       data?: unknown;
     };
@@ -208,6 +222,8 @@ export function renderResult(
   }
   if (expanded && details.sessionFile) line(theme.fg('dim', plain(details.sessionFile)));
 
+  if (data.nextOffset !== undefined)
+    row(theme.fg('muted', `More available · offset ${data.nextOffset}`));
   const text =
     data.error?.message ?? data.text ?? (typeof data.data === 'string' ? data.data : undefined);
   if (text !== undefined) {
@@ -216,15 +232,33 @@ export function renderResult(
     else box.addChild(new Markdown(plain(text), 0, 0, getMarkdownTheme()));
   } else if (expanded) {
     line(theme.fg('toolOutput', plain(JSON.stringify(data.data, null, 2) ?? raw)));
-  } else if (Array.isArray(data.data)) {
-    row(theme.fg('toolOutput', `${data.data.length} history entries`));
-  } else {
-    const info = data.data as
-      { name?: string; toolCalls?: unknown[]; toolResults?: unknown[] } | undefined;
+  } else if (data.view === 'content') {
+    const info = data.data as { preview?: string; sizeBytes?: number } | null;
     row(
       theme.fg(
         'toolOutput',
-        `${brief(info?.name ?? 'Session')} · ${count(info?.toolCalls?.length ?? 0, 'tool call')} · ${count(info?.toolResults?.length ?? 0, 'result')}`,
+        data.type === 'image'
+          ? `${brief(info?.preview ?? 'Image')} · ${info?.sizeBytes} bytes`
+          : brief(JSON.stringify(data.data)),
+      ),
+    );
+  } else if (Array.isArray(data.data)) {
+    row(theme.fg('toolOutput', `${data.data.length} history entries`));
+  } else {
+    // Older saved inspections have full arrays and no totals.
+    const info = data.data as Partial<SessionInspection> | undefined;
+    const calls = info?.totals?.toolCalls ?? info?.toolCalls?.length ?? 0;
+    const results = info?.totals?.toolResults ?? info?.toolResults?.length ?? 0;
+    row(
+      theme.fg(
+        'toolOutput',
+        metadata([
+          info?.name ?? 'Session',
+          count(calls, 'tool call'),
+          count(results, 'result'),
+          info?.totals?.images ? count(info.totals.images, 'image') : false,
+          info?.truncated && 'recent previews only',
+        ]),
       ),
     );
   }

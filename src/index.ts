@@ -11,11 +11,19 @@ export {
   start,
   thinkingLevels,
 } from './core.ts';
+export { discover, retrieve } from './inspection.ts';
+export type {
+  InspectionOptions,
+  InspectionRow,
+  InspectionSummary,
+  ImageBlock,
+} from './inspection.ts';
 export type { RunProgress } from './progress.ts';
 export type { SessionSettings } from './settings.ts';
 export type {
   AssistantMessage,
   FailureResult,
+  InspectionLocation,
   SessionIdentity,
   RunOptions,
   RunResult,

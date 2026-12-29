@@ -137,6 +137,9 @@ test('native settings follow the active branch and are applied to actual child a
   );
   assert.deepEqual((await continueSession(file, { prompt: 'forked' })).settings, first.settings);
   assert.ok(lastArgs().includes('--no-extensions'));
+  assert.equal(result(file, { run: changed.run }), changed.text);
+  assert.deepEqual(inspectSession(file, { run: changed.run }).settings, changed.settings);
+  assert.equal(inspectSession(file, { run: followup.run }).totals.toolResults, 1);
 });
 
 test('unknown, missing or invalid settings cannot silently revert to normal Pi tools', async (t) => {

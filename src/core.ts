@@ -5,8 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FileEntry, SessionEntry, SessionMessageEntry } from '@earendil-works/pi-coding-agent';
+import { summarize, type SessionInspection } from './inspection.ts';
 import { observeProgress, type RunProgress, type RunSettings } from './progress.ts';
 import { parseSettings, settingsKey, type SessionSettings } from './settings.ts';
+
+export type { SessionInspection } from './inspection.ts';
 
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ThinkingLevel = (typeof thinkingLevels)[number];
@@ -17,6 +20,11 @@ export type Usage = AssistantMessage['usage'];
 export interface SessionLocation {
   cwd?: string;
   sessionDir?: string;
+}
+
+export interface InspectionLocation extends SessionLocation {
+  /** Opaque entry range returned by start/continue. Omit for the whole session. */
+  run?: string;
 }
 
 export interface RunOptions extends SessionLocation {
@@ -42,10 +50,15 @@ export interface SessionSnapshot {
   name?: string;
   settings: SessionSettings | null;
   entries: FileEntry[];
+  /** Original UTF-8 bytes per entry, excluding line separators. */
+  entryBytes: number[];
+  activeIds: Set<string>;
   messages: SessionMessage[];
 }
 
 export interface RunResult {
+  /** Pass back to inspection to see only this invocation. */
+  run: string;
   sessionFile: string;
   sessionId: string;
   name?: string;
@@ -109,17 +122,6 @@ export function failureResult(error: unknown): FailureResult {
   };
 }
 
-export interface SessionInspection {
-  sessionFile: string;
-  sessionId: string;
-  name?: string;
-  cwd: string;
-  settings: SessionSettings | null;
-  lastAssistant?: AssistantMessage;
-  toolCalls: Extract<AssistantMessage['content'][number], { type: 'toolCall' }>[];
-  toolResults: Extract<SessionMessage, { role: 'toolResult' }>[];
-}
-
 export function isThinkingLevel(value: string): value is ThinkingLevel {
   return (thinkingLevels as readonly string[]).includes(value);
 }
@@ -156,13 +158,15 @@ export function sessionDirectory({
   return path.join(agentDir, 'sessions', encoded);
 }
 
-function entriesAt(file: string): FileEntry[] {
+function entriesAt(file: string, sizes?: number[]): FileEntry[] {
   const lines = fs.readFileSync(file, 'utf8').split('\n');
   return lines.flatMap((line, index): FileEntry[] => {
     if (!line.trim()) return [];
     try {
       // Native Pi transcripts are the serialization boundary; preserve all entry fields.
-      return [JSON.parse(line) as FileEntry];
+      const entry = JSON.parse(line) as FileEntry;
+      sizes?.push(Buffer.byteLength(line) - Number(line.endsWith('\r')));
+      return [entry];
     } catch (error) {
       if (index === lines.length - 1) return []; // A live append may be incomplete.
       throw error;
@@ -206,13 +210,27 @@ export function resolveSession(ref: string, options: SessionLocation = {}): stri
   return matches[0]!;
 }
 
-function readNativeSession(sessionFile: string): SessionSnapshot {
-  const entries = entriesAt(sessionFile);
-  const header = entries[0];
+function readNativeSession(sessionFile: string, run?: string): SessionSnapshot {
+  const sizes: number[] = [];
+  const all = entriesAt(sessionFile, sizes);
+  const header = all[0];
   if (header?.type !== 'session' || header.version !== 3 || !header.cwd) {
     throw new Error('Expected a Pi v3 session JSONL with a workspace.');
   }
-  const nodes = entries.filter((entry): entry is SessionEntry => entry.type !== 'session');
+  // Resolve the historical leaf before walking its parents. Later continuations
+  // and branch changes must not change the settings or messages of a saved run.
+  let start = 0,
+    end = all.length - 1;
+  if (run !== undefined) {
+    const [first, last, extra] = run.split('..');
+    start = all.findIndex((entry) => entry.id === first);
+    end = all.findIndex((entry) => entry.id === last);
+    if (extra !== undefined || start < 1 || end < start)
+      throw new Error('Unknown run. Use the run returned by start or continue for this session.');
+  }
+  const throughLeaf = run ? all.slice(0, end + 1) : all;
+  const entries = run ? throughLeaf.slice(start) : all;
+  const nodes = throughLeaf.filter((entry): entry is SessionEntry => entry.type !== 'session');
   const byId = new Map(nodes.map((entry) => [entry.id, entry]));
   const branch: SessionEntry[] = [];
   const seen = new Set<string>();
@@ -225,22 +243,27 @@ function readNativeSession(sessionFile: string): SessionSnapshot {
   }
   branch.reverse();
   const saved = branch.findLast((e) => e.type === 'custom' && e.customType === settingsKey);
-  const messages = branch.flatMap((entry) => (entry.type === 'message' ? [entry.message] : []));
+  if (run) for (let i = 0; i < start; i++) seen.delete(all[i]!.id);
+  const messages = branch.flatMap((e) =>
+    e.type === 'message' && seen.has(e.id) ? [e.message] : [],
+  );
   return {
     sessionFile,
     sessionId: header.id,
     cwd: header.cwd,
-    name: entries.findLast((entry) => entry.type === 'session_info')?.name,
+    name: throughLeaf.findLast((entry) => entry.type === 'session_info')?.name,
     settings: saved?.type === 'custom' ? parseSettings(saved.data) : null,
     entries,
+    entryBytes: run ? sizes.slice(start, end + 1) : sizes,
+    activeIds: seen,
     messages,
   };
 }
 
-export function readSession(ref: string, options: SessionLocation = {}): SessionSnapshot {
+export function readSession(ref: string, options: InspectionLocation = {}): SessionSnapshot {
   const sessionFile = resolveSession(ref, options);
   try {
-    return readNativeSession(sessionFile);
+    return readNativeSession(sessionFile, options.run);
   } catch (error) {
     throw new SubagentError(error, { sessionFile });
   }
@@ -268,7 +291,7 @@ function finalText({ messages }: SessionSnapshot): string {
     .join('\n');
 }
 
-export function result(ref: string, options?: SessionLocation): string {
+export function result(ref: string, options?: InspectionLocation): string {
   const snapshot = readSession(ref, options);
   try {
     return finalText(snapshot);
@@ -277,22 +300,8 @@ export function result(ref: string, options?: SessionLocation): string {
   }
 }
 
-export function inspectSession(ref: string, options?: SessionLocation): SessionInspection {
-  const { sessionFile, sessionId, name, cwd, settings, messages } = readSession(ref, options);
-  return {
-    sessionFile,
-    sessionId,
-    name,
-    cwd,
-    settings,
-    lastAssistant: messages.findLast((message) => message.role === 'assistant'),
-    toolCalls: messages.flatMap((message) =>
-      message.role === 'assistant'
-        ? message.content.filter((block) => block.type === 'toolCall')
-        : [],
-    ),
-    toolResults: messages.filter((message) => message.role === 'toolResult'),
-  };
+export function inspectSession(ref: string, options?: InspectionLocation): SessionInspection {
+  return summarize(readSession(ref, options));
 }
 
 function usageFor(entries: FileEntry[]): Usage {
@@ -480,14 +489,18 @@ async function runSession(
       'Pi did not produce a new assistant response; refusing to return the previous answer.',
     );
   }
-  const added = completed.entries.filter((entry) => !previousIds.has(entry.id));
+  const added = completed.entries.filter(
+    (entry) => entry.type !== 'session' && !previousIds.has(entry.id),
+  );
+  const text = finalText(completed);
   return {
+    run: `${added[0]!.id}..${added.at(-1)!.id}`,
     name: completed.name,
     sessionId: completed.sessionId,
     sessionFile,
     model: lastAssistant ? `${lastAssistant.provider}/${lastAssistant.model}` : undefined,
     thinking: lastAssistant?.thinkingLevel,
-    text: finalText(completed),
+    text,
     settings,
     toolErrors: added.filter(
       (e) => e.type === 'message' && e.message.role === 'toolResult' && e.message.isError,

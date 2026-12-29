@@ -1,15 +1,16 @@
 import path from 'node:path';
-import type {
-  AgentToolResult,
-  AgentToolUpdateCallback,
-  ExtensionAPI,
-  ExtensionToolContext,
+import {
+  DEFAULT_MAX_BYTES,
+  type AgentToolResult,
+  type AgentToolUpdateCallback,
+  type ExtensionAPI,
+  type ExtensionToolContext,
 } from '@earendil-works/pi-coding-agent';
+import { getImageDimensions } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
 import {
   continueSession,
   failureResult,
-  inspectSession,
   readSession,
   resolveSession,
   result,
@@ -18,6 +19,7 @@ import {
   type RunResult,
   type SessionLocation,
 } from './core.ts';
+import { discover, historyPage, resultPage, retrieve, type ImageBlock } from './inspection.ts';
 import type { RunProgress } from './progress.ts';
 import { installNestedProgress, renderCall, renderResult, type ToolDetails } from './tui.ts';
 
@@ -67,6 +69,7 @@ const common = {
   ),
 };
 const runOutput = Type.Object({
+  run: Type.String(),
   name: Type.Union([Type.String(), Type.Null()]),
   sessionId: Type.String(),
   sessionFile: Type.String(),
@@ -117,6 +120,7 @@ function content(value: unknown): { type: 'text'; text: string }[] {
 
 function answer(response: RunResult) {
   const structuredContent = {
+    run: response.run,
     name: response.name ?? null,
     sessionId: response.sessionId,
     sessionFile: response.sessionFile,
@@ -191,8 +195,24 @@ async function runTool(
   return result;
 }
 
-function json(value: unknown): NonNullable<AgentToolResult['structuredContent']> {
-  return JSON.parse(JSON.stringify(value)) as NonNullable<AgentToolResult['structuredContent']>;
+function inspectionResult(
+  sessionFile: string,
+  view: string,
+  page: { data: unknown },
+  image?: ImageBlock,
+): AgentToolResult<ToolDetails> {
+  // Only an explicit image ref may carry pixels. Pi sends the native block to
+  // the model; codemode can call image(response.image) without printing base64.
+  const text = JSON.stringify({ sessionFile, view, ...page });
+  if (Buffer.byteLength(text) > DEFAULT_MAX_BYTES)
+    throw new Error(
+      'Inspection metadata exceeds the 50 KiB limit. Read the native session file instead.',
+    );
+  return {
+    content: [{ type: 'text', text }, ...(image ? [image] : [])],
+    details: { sessionFile },
+    structuredContent: image ? { ...JSON.parse(text), image } : JSON.parse(text),
+  };
 }
 
 export default function extension(pi: ExtensionAPI): void {
@@ -270,25 +290,69 @@ export default function extension(pi: ExtensionAPI): void {
     name: 'subagent_inspect',
     label: 'Inspect subagent',
     description:
-      'Read native Pi JSONL without launching a model or modifying it. Default summary returns session identity, latest assistant, and tool calls/results; history returns all raw entries; result returns final text. Returns full data without wrapper truncation, both directly and through codemode. This is a snapshot read, not a completion check.',
-    promptSnippet:
-      'Inspect a subagent’s native session history or retrieve its final answer without a model call.',
+      'Inspect a saved child without running it. Pass session alone for recent previews, sizes and refs. Copy a ref into {session, ref} to fetch just that text, JSON or native image. Only an explicit image ref returns pixels (up to 5 MiB; in codemode use image(response.image)). Text/JSON capped at 50 KiB; pass nextOffset as offset for more. Snapshot, not a completion check.',
+    promptSnippet: 'Inspect a saved subagent; pass back a ref to retrieve one item.',
     namespace,
     executionMode: 'parallel',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     parameters: Type.Object({
       session: sessionReference,
+      ref: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: 'Copy from recent to fetch one item. Omit view.',
+        }),
+      ),
+      run: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: 'Optional run from start/continue. Restricts inspection to that invocation.',
+        }),
+      ),
+      filter: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: 'Summary: images, errors, or an exact tool name.',
+        }),
+      ),
       view: Type.Optional(
         Type.Union([Type.Literal('summary'), Type.Literal('history'), Type.Literal('result')], {
           description:
-            'Default summary: data is a session/tool overview object. history: data is a raw entry array. result: data is final text.',
+            'summary (default): discover refs, newest first. history: sanitized entries in file order. result: final answer text.',
+        }),
+      ),
+      offset: Type.Optional(
+        Type.Integer({
+          minimum: 0,
+          description:
+            'Zero-based item (summary), entry (history) or character (text). Defaults to 0.',
+        }),
+      ),
+      limit: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          description: 'Maximum items, entries or characters to return.',
         }),
       ),
       cwd: common.cwd,
       sessionDir: common.sessionDir,
     }),
     outputSchema: Type.Union([
-      Type.Object({ sessionFile: Type.String(), view: Type.String(), data: Type.Unknown() }),
+      Type.Object({
+        sessionFile: Type.String(),
+        view: Type.String(),
+        data: Type.Unknown(),
+        type: Type.Optional(Type.String()),
+        image: Type.Optional(
+          Type.Object({
+            type: Type.Literal('image'),
+            mimeType: Type.String(),
+            data: Type.String(),
+          }),
+        ),
+        total: Type.Optional(Type.Integer()),
+        nextOffset: Type.Optional(Type.Integer()),
+      }),
       errorOutput,
     ]),
     renderCall: renderCall('inspect'),
@@ -297,21 +361,33 @@ export default function extension(pi: ExtensionAPI): void {
       try {
         operationSignal(signal).throwIfAborted();
         const sessionFile = resolveSession(params.session, location(params, ctx));
-        const view = params.view ?? 'summary';
-        const data =
-          view === 'history'
-            ? readSession(sessionFile).entries
-            : view === 'result'
-              ? result(sessionFile)
-              : inspectSession(sessionFile);
-        const structuredContent = { sessionFile, view, data: json(data) };
-        return {
-          content: content(structuredContent),
-          details: { sessionFile },
-          structuredContent,
-        };
+        const { view = 'summary', ref, run, filter, offset, limit } = params;
+        if (ref !== undefined && params.view !== undefined)
+          throw new Error('Pass ref without view.');
+        if (filter !== undefined && (ref !== undefined || view !== 'summary'))
+          throw new Error('Use filter only to discover refs.');
+        if (view === 'result')
+          return inspectionResult(
+            sessionFile,
+            view,
+            resultPage(result(sessionFile, { run }), offset, limit),
+          );
+        const snapshot = readSession(sessionFile, { run });
+        const options = { offset, limit, filter, dimensions: getImageDimensions };
+        if (ref !== undefined) {
+          const { page, image } = retrieve(snapshot, ref, options);
+          return inspectionResult(sessionFile, 'content', page, image);
+        }
+        if (view === 'history')
+          return inspectionResult(sessionFile, view, historyPage(snapshot.entries, offset, limit));
+        return inspectionResult(sessionFile, view, discover(snapshot, options));
       } catch (error) {
-        return failed(error);
+        const failure = failed(error);
+        return Buffer.byteLength(failure.content[0]!.text) <= DEFAULT_MAX_BYTES
+          ? failure
+          : failed(
+              new Error('Inspection error exceeds the 50 KiB limit. Check the session reference.'),
+            );
       }
     },
   });
