@@ -26,6 +26,11 @@ function preview(text: string, limit = 240): string {
   return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') + '… [truncated]';
 }
 
+// Keep the filename visible even when the parent directory is very long.
+function pathPreview(path: string) {
+  return path.length <= 120 ? path : '…' + path.slice(-119).replace(/^[\uDC00-\uDFFF]/, '');
+}
+
 function imageBytes(image: ImageBlock) {
   return Buffer.byteLength(image.data, 'base64');
 }
@@ -52,6 +57,7 @@ type Part = Payload & {
   status?: 'success' | 'error';
   durationMs?: number;
   toolCallId?: string;
+  readPath?: string;
 };
 
 /** The only addressable data. Rebuild refs from native IDs and block positions,
@@ -64,8 +70,10 @@ function parts(entry: FileEntry): Part[] {
     payload: Payload,
     tool?: string,
     toolCallId?: string,
-  ) => {
-    items.push({ ref: `${entry.id}:${suffix}`, source, tool, toolCallId, ...payload });
+  ): Part => {
+    const part = { ref: `${entry.id}:${suffix}`, source, tool, toolCallId, ...payload };
+    items.push(part);
+    return part;
   };
   const text = (value: string): Payload => ({ type: 'text', text: value });
   const json = (value: unknown): Payload => ({ type: 'json', text: inspectionJSON(value ?? null) });
@@ -85,8 +93,11 @@ function parts(entry: FileEntry): Part[] {
       if (typeof content === 'string') add(0, source, text(content));
       else if (Array.isArray(content)) {
         for (const [i, block] of content.entries()) {
-          if (block.type === 'toolCall')
-            add(i, 'arguments', json(block.arguments), block.name, block.id);
+          if (block.type === 'toolCall') {
+            const call = add(i, 'arguments', json(block.arguments), block.name, block.id);
+            if (block.name === 'read' && typeof block.arguments?.path === 'string')
+              call.readPath = block.arguments.path;
+          }
           if (block.type === 'text')
             add(i, source, text(block.text), result?.toolName, result?.toolCallId);
           if (block.type === 'image')
@@ -163,6 +174,8 @@ export interface InspectionRow {
   entrySizeBytes: number;
   /** Matching tool arguments, even when calls ran in parallel. */
   callRef?: string;
+  /** Image from a read call. Long paths show the filename end; callRef has the full path. */
+  sourcePath?: string;
   sizeBytes: number;
   estimatedTokens: number;
   preview: string;
@@ -216,10 +229,16 @@ export function discover(snapshot: SessionSnapshot, options: InspectionOptions =
       if (entry.message.isError) totals.toolErrors++;
     }
     for (const part of parts(entry).reverse()) {
+      // Pi often appends details: {} to failures. Keep old refs valid, but don't
+      // let an empty wrapper displace the actual error in a one-item preview.
+      if (part.source === 'details' && part.type === 'json' && part.text === '{}') continue;
       if (part.source === 'arguments') {
         totals.toolCalls++;
         if (part.toolCallId) {
-          for (const row of pending.get(part.toolCallId) ?? []) row.callRef = part.ref;
+          for (const row of pending.get(part.toolCallId) ?? []) {
+            row.callRef = part.ref;
+            if (row.type === 'image' && part.readPath) row.sourcePath = pathPreview(part.readPath);
+          }
           pending.delete(part.toolCallId);
         }
       }
@@ -242,6 +261,12 @@ export function discover(snapshot: SessionSnapshot, options: InspectionOptions =
         pending.set(part.toolCallId, group);
       }
     }
+  }
+  // callRef and sourcePath arrive after the initial byte check. Page any rows
+  // they push over budget, without advancing the cursor past those rows.
+  let bytes = Buffer.byteLength(JSON.stringify(recent));
+  while (bytes > discoveryBytes && recent.length) {
+    bytes -= Buffer.byteLength(JSON.stringify(recent.pop())) + 1;
   }
   if (offset < total && recent.length === 0)
     throw new Error('Cannot fit a preview. Check offset and limit or use history.');

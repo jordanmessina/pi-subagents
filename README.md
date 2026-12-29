@@ -215,6 +215,7 @@ For example, a screenshot might look like this (some fields omitted):
   "ref": "0e0d50d9",
   "tool": "read",
   "type": "image",
+  "sourcePath": "captures/canvas.png",
   "preview": "image/png 1440×935",
   "sizeBytes": 239283,
   "estimatedTokens": 1200
@@ -229,8 +230,9 @@ Copy the ref back into the **same tool**. Don't construct it or add a `view`:
 
 That returns **one native image**, not its base64 as text. The same pattern retrieves text,
 tool arguments, or recorded JSON such as edit details. An entry can produce several refs.
-A tool result's `callRef`, when available, retrieves its arguments. File paths are just paths:
-inspection never opens files mentioned by the child or recreates artifacts it didn't save.
+Image previews from `read` include `sourcePath` when available, so you can pick a screenshot
+by filename without fetching pixels. Long paths show the end; use `callRef` for the full tool
+arguments. Inspection never opens files mentioned by the child or recreates missing artifacts.
 
 **Optional controls**
 
@@ -239,6 +241,7 @@ inspection never opens files mentioned by the child or recreates artifacts it di
   native entry IDs, not positions in a moving list.
 - `filter` narrows discovery to `images`, `errors`, or an exact tool name. For example,
   `{ "session": "terra", "filter": "images", "limit": 1 }` finds the newest image without fetching it.
+  Discovery skips empty `details: {}` previews so they don't hide errors. History keeps them.
 - `view: "result"` reads saved final text. `view: "history"` reads sanitized entries in file
   order, including other branches. To inspect the entry behind a preview, use its `offset`
   with `view: "history", limit: 1` in the same scope. The default `summary` follows the active branch.

@@ -21,7 +21,7 @@ import {
   type TUI,
 } from '@earendil-works/pi-tui';
 import { readSession, resolveSession } from '../src/core.ts';
-import type { InspectionSummary } from '../src/inspection.ts';
+import { discover, retrieve, type InspectionSummary } from '../src/inspection.ts';
 import { observeProgress, type RunProgress } from '../src/progress.ts';
 import { renderResult, type ToolDetails } from '../src/tui.ts';
 import { fixture, until } from './helpers.ts';
@@ -398,6 +398,7 @@ test('only explicit image refs retrieve native screenshots; discovery and histor
   );
   const first = summary.recent.find((r) => r.type === 'image')!;
   assert.equal(first.durationMs, 12);
+  assert.equal(first.sourcePath, 'screen.png');
   assert.equal(first.sizeBytes, 333000);
   assert.equal(first.entrySizeBytes, Buffer.byteLength(JSON.stringify(entries[first.offset])));
   assert.equal(first.estimatedTokens, 1200);
@@ -426,11 +427,13 @@ test('only explicit image refs retrieve native screenshots; discovery and histor
   };
   assert.equal(indexData.data.recent.length, 1);
   assert.equal(indexData.data.recent[0]!.ref, first.ref);
+  assert.equal(indexData.data.recent[0]!.sourcePath, 'screen.png');
   assert.equal(indexData.nextOffset, 1);
   assert.equal(indexData.total, 12);
   assert.equal(index.content.length, 1);
   const note = summary.recent.find((r) => r.offset === first.offset && r.type === 'text')!;
   assert.notEqual(note.ref, first.ref);
+  assert.equal(note.sourcePath, undefined);
   const readNote = await fetch({ ref: note.ref });
   assert.equal(readNote.content.length, 1);
   assert.equal((readNote.structuredContent as unknown as { data: string }).data, 'Read image');
@@ -464,6 +467,61 @@ test('only explicit image refs retrieve native screenshots; discovery and histor
   assert.ok(JSON.stringify(readSession(session).entries[1]).includes(image.data));
 });
 
+test('image discovery links parallel reads by call ID and budgets paths before paging', (t) => {
+  const { workspace, temp } = fixture(t);
+  const session = path.join(temp, 'parallel.jsonl');
+  const calls = Array.from({ length: 48 }, (_, i) => ({
+    type: 'toolCall',
+    name: i === 0 ? 'render' : 'read',
+    id: `call-${i}`,
+    arguments: { path: '📷/'.repeat(100) + `capture-${i}.png` },
+  }));
+  const entries = [
+    { type: 'session', version: 3, id: 'parallel', cwd: workspace },
+    {
+      type: 'message',
+      id: 'calls',
+      parentId: null,
+      message: { role: 'assistant', content: calls },
+    },
+    ...calls.toReversed().map((call, i) => ({
+      type: 'message',
+      id: `result-${i}`,
+      parentId: i ? `result-${i - 1}` : 'calls',
+      message: {
+        role: 'toolResult',
+        toolName: call.name,
+        toolCallId: call.id,
+        isError: false,
+        content: [{ type: 'image', mimeType: 'image/png', data: 'YWFh' }],
+      },
+    })),
+  ];
+  fs.writeFileSync(session, entries.map((e) => JSON.stringify(e)).join('\n'));
+  const snapshot = readSession(session);
+  let seen = 0;
+  for (;;) {
+    const { data, total, nextOffset } = discover(snapshot, { filter: 'images', offset: seen });
+    assert.equal(total, calls.length);
+    assert.ok(Buffer.byteLength(JSON.stringify(data.recent)) <= 12 * 1024);
+    assert.ok(data.recent.length > 0 && data.recent.length < total);
+    for (const row of data.recent) {
+      const call = calls[seen++]!;
+      assert.deepEqual(retrieve(snapshot, row.callRef!).page.data, call.arguments);
+      if (call.name !== 'read') assert.equal(row.sourcePath, undefined);
+      else {
+        assert.ok(row.sourcePath);
+        assert.ok(row.sourcePath.startsWith('…') && row.sourcePath.length <= 120);
+        assert.ok(row.sourcePath.endsWith(`capture-${seen - 1}.png`));
+        assert.doesNotMatch(row.sourcePath, /[\uD800-\uDFFF]/u);
+      }
+    }
+    if (nextOffset === undefined) break;
+    assert.equal(nextOffset, seen);
+  }
+  assert.equal(seen, calls.length);
+});
+
 test('long inspections keep recent previews, count the active branch and page all entries', async (t) => {
   const { workspace, sessions, temp } = fixture(t);
   const extension = await load(
@@ -484,6 +542,7 @@ test('long inspections keep recent previews, count the active branch and page al
         toolName: 'bash',
         toolCallId: `call-${i}`,
         isError: i === 0 || i === 99,
+        details: i === 0 ? {} : undefined, // Pi includes empty details alongside read failures.
         content: [{ type: 'text', text: `output-${i} ` + '界\u0001'.repeat(500) }],
       },
     })),
@@ -522,17 +581,20 @@ test('long inspections keep recent previews, count the active branch and page al
   const response = await tool.execute('inspect', { session }, undefined, undefined, ctx);
   const errors = await tool.execute(
     'inspect',
-    { session, filter: 'errors' },
+    { session, filter: 'errors', limit: 1 },
     undefined,
     undefined,
     ctx,
   );
-  const failed = (errors.structuredContent as unknown as { data: InspectionSummary }).data.recent;
-  assert.deepEqual(
-    failed.map((r) => r.ref),
-    ['0'],
-  );
-  assert.equal(failed[0]!.status, 'error');
+  const failed = errors.structuredContent as unknown as { data: InspectionSummary; total: number };
+  assert.equal(failed.total, 1);
+  assert.equal(failed.data.recent[0]!.ref, '0');
+  assert.equal(failed.data.recent[0]!.status, 'error');
+  assert.match(failed.data.recent[0]!.preview, /^output-0 /);
+  assert.equal(failed.data.content.json.blocks, 0);
+  const original = await inspect<{ message: { details: unknown } }[]>('history', 1, 1);
+  assert.deepEqual(original.data[0]!.message.details, {});
+  assert.deepEqual(retrieve(readSession(session), '0:details').page.data, {});
   assert.match(
     display(extension, 'subagent_inspect', { session })(response),
     /100 results · recent previews only/,
